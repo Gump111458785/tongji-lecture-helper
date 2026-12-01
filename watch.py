@@ -248,6 +248,10 @@ def grab(
             return "out_of_scope", msg
         if any(w in msg for w in FULL_WORDS):
             return "full", msg
+        # "报名失败！请重新进入详情页" 是名额被抢走时的措辞，按已满处理，
+        # 等它重新出现在「有余位」列表里再抢
+        if "重新进入详情页" in msg:
+            return "full", msg
         if any(w in msg for w in ENDED_WORDS):
             return "ended", msg
         if any(w in msg for w in NOT_START_WORDS):

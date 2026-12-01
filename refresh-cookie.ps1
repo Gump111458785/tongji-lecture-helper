@@ -63,8 +63,17 @@ try {
     if ($rc -ne 0) { exit $rc }
     Write-Host ''
     Write-Host '[*] verifying with doctor ...'
-    & (Join-Path $here 'tjh.cmd') doctor
-    exit $LASTEXITCODE
+    $verify = (& (Join-Path $here 'tjh.cmd') doctor 2>&1 | Out-String)
+    $vrc = $LASTEXITCODE
+    Write-Host $verify
+    if ($vrc -eq 0) { exit 0 }
+    # 本机可能开着隧道/代理，连不上站点；这不影响 cookie 提取和推送，
+    # 认证是否真的有效由服务器端自己判断，所以这里只警告不中断。
+    if ($verify -match '网络错误|SSLError|timed out|Connection|EOF') {
+        Write-Host '[!] 本机连不上站点（可能在隧道里），cookie 已提取，继续推送'
+        exit 0
+    }
+    exit $vrc
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
