@@ -500,7 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slow-poll", type=float, default=600.0, help="拉「未开始」列表间隔")
     parser.add_argument("--level", type=int, default=2, help="只抢某级别：0 全部 / 1 校级 / 2 院级（默认只抢院级）")
     parser.add_argument("--arm", type=float, default=180.0, help="开放前多少秒进入卡点")
-    parser.add_argument("--lead", type=float, default=0.4)
+    parser.add_argument("--lead", type=float, default=1.0,
+                        help="提前多少秒开始提交（抵消 Date 头秒级精度的校准误差）")
     parser.add_argument("--patience", type=float, default=180.0, help="卡点后最多坚持秒数")
     parser.add_argument("--now-patience", type=float, default=20.0, help="已开放讲座单次尝试的坚持秒数")
     parser.add_argument("--interval", type=float, default=0.25)
