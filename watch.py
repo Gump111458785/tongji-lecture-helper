@@ -310,7 +310,13 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
             pass
     if rec.get("result") in TERMINAL:
         return
-    if time.time() - float(rec.get("last_try") or 0) < args.retry_gap:
+    # 反复"已满"的场次会一直挂在「有余位」列表里，退避时间逐次拉长，
+    # 避免每秒空刷（2026-12-02 10:00 那场就刷了 20 分钟）
+    gap = args.retry_gap
+    full_count = int(rec.get("full_count") or 0)
+    if full_count:
+        gap = min(5 * (2 ** min(full_count, 5)), 120)
+    if time.time() - float(rec.get("last_try") or 0) < gap:
         return
 
     target_ts = None
@@ -359,6 +365,7 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         # 服务端说"已提交报名，等待结果"：视为已报名，等复核确认
         entry["result"] = "registered"
         entry.pop("last_try", None)
+        entry.pop("full_count", None)
         entry["verify_at"] = time.time() + args.verify_after
         today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
         counters = state.setdefault("counters", {})
@@ -367,6 +374,7 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
     elif result in ("registered",):
         entry["result"] = "registered"
         entry.pop("last_try", None)
+        entry.pop("full_count", None)
         entry["verify_at"] = time.time() + args.verify_after
         today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
         counters = state.setdefault("counters", {})
@@ -385,10 +393,11 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         log.info("（dry-run）《%s》：%s", title, detail)
     elif result == "full":
         entry["result"] = "full"
-        # 不要把 last_try 留在这里：讲座重新出现在「有余位」里就意味着又有名额，
-        # 必须能立刻再抢，不能被 5 分钟重试间隔挡住。
-        entry.pop("last_try", None)
-        log.info("《%s》已满，等下一次放出", title)
+        # 记下连续"已满"次数，让下一次尝试逐级退避（5s→10s→…→120s），
+        # 否则这种"列表显示有余位、提交说已满"的场次会被每秒刷一次
+        entry["full_count"] = full_count + 1
+        entry["last_try"] = time.time()
+        log.info("《%s》已满（连续 %d 次），%.0fs 后再试", title, full_count + 1, min(5 * (2 ** min(full_count + 1, 5)), 120))
     else:
         entry["result"] = result
         log.info("《%s》本次未成功：%s（%s）", title, result, detail)
@@ -560,6 +569,17 @@ def main(argv: list[str] | None = None) -> int:
                 for row in fetch_all(api, status=3, time_filter=0, class_level=args.level):
                     handle_row(api, row, args, state)
                 next_slow = time.time() + args.slow_poll
+                # 如果已登记的场次马上要开放，把下一次「未开始」扫描提前到卡点窗口，
+                # 否则 slow-poll(600s) > arm(180s)，会整段错过卡点，只能在开放后才发现
+                for rec in state["lectures"].values():
+                    if rec.get("result") in TERMINAL or not rec.get("open_at"):
+                        continue
+                    t = parse_time(rec["open_at"])
+                    if not t:
+                        continue
+                    wake = t.timestamp() - args.arm - 5
+                    if time.time() < wake < next_slow:
+                        next_slow = wake
 
             # 复核已报名的讲座，抓"当时成功、后来回滚"的假成功
             verify_registrations(api, state)
