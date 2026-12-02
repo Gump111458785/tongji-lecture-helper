@@ -569,17 +569,24 @@ def main(argv: list[str] | None = None) -> int:
                 for row in fetch_all(api, status=3, time_filter=0, class_level=args.level):
                     handle_row(api, row, args, state)
                 next_slow = time.time() + args.slow_poll
-                # 如果已登记的场次马上要开放，把下一次「未开始」扫描提前到卡点窗口，
-                # 否则 slow-poll(600s) > arm(180s)，会整段错过卡点，只能在开放后才发现
+                # 如果已登记的场次马上要开放，把下一次「未开始」扫描提前到卡点窗口内。
+                # 注意唤醒点必须落在 open-arm 之后：如果把扫描排在 open-arm-5，
+                # 那时 wait 还大于 arm，只登记不卡点，之后 next_slow 推到 +600s，
+                # 整段窗口就错过了（2026-12-02 14:00 那场就是这么丢的）。
                 for rec in state["lectures"].values():
                     if rec.get("result") in TERMINAL or not rec.get("open_at"):
                         continue
                     t = parse_time(rec["open_at"])
                     if not t:
                         continue
-                    wake = t.timestamp() - args.arm - 5
+                    wake = t.timestamp() - args.arm + 15
                     if time.time() < wake < next_slow:
                         next_slow = wake
+                        log.info(
+                            "卡点唤醒：%s 将于 %s 扫描并进入卡点",
+                            rec.get("title"),
+                            datetime.fromtimestamp(wake, CN_TZ).strftime("%m-%d %H:%M:%S"),
+                        )
 
             # 复核已报名的讲座，抓"当时成功、后来回滚"的假成功
             verify_registrations(api, state)
