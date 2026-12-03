@@ -222,13 +222,16 @@ def grab(
             # status 9 / "已报名"：这场本来就报过了
             if "'status': 9" in text or "已报名" in text:
                 return "registered", text
+            # "当前讲座已报满"（status 10）等：确实没位了，别再空转
+            if any(w in text for w in FULL_WORDS) or "'status': 10" in text:
+                return "full", text
             if any(w in text for w in NOT_START_WORDS):
                 time.sleep(args.interval)
                 continue
             # 开放瞬间的通用拒绝：继续试，别放弃
             if "重新进入详情页" in text:
                 soft_fail += 1
-                if soft_fail >= 30:
+                if soft_fail >= 12:
                     return "error", text
                 time.sleep(args.interval)
                 continue
