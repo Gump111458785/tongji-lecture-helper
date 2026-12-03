@@ -109,6 +109,31 @@ def fmt_ts(ts: float) -> str:
     return datetime.fromtimestamp(ts, CN_TZ).strftime("%H:%M:%S.%f")[:-3]
 
 
+def parse_server_time(value: str) -> float | None:
+    """解析 '2026-12-03T09:54:20.3597988+08:00' 这类高精度时间戳。
+
+    Python 3.8 的 fromisoformat 不接受 7 位小数，所以这里把小数截到 6 位。
+    """
+    if not value:
+        return None
+    m = re.match(
+        r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d+))?([+-]\d{2}:\d{2}|Z)?",
+        value.strip(),
+    )
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    frac = (frac + "000000")[:6] if frac else "000000"
+    tz = "+00:00" if tz == "Z" else (tz or "")
+    try:
+        dt = datetime.fromisoformat(f"{base}.{frac}{tz}")
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=CN_TZ)
+    return dt.timestamp()
+
+
 class TjLecture:
     def __init__(
         self,
@@ -200,6 +225,7 @@ class TjLecture:
         if self.verbose:
             print(f"→ {method} {path} params={params} form={form}", file=sys.stderr)
 
+        t0 = time.time()
         try:
             resp = self.session.request(
                 method,
@@ -212,6 +238,7 @@ class TjLecture:
             )
         except requests.RequestException as exc:
             raise ApiError(f"网络错误：{exc}") from exc
+        t1 = time.time()
 
         if resp.status_code >= 500:
             hint = (
@@ -232,12 +259,35 @@ class TjLecture:
         if isinstance(payload, dict) and payload.get("code") == 40001:
             raise TokenExpired("服务端返回 code=40001：登录态失效，请重新获取 token")
 
+        # 顺手用响应里的高精度 nowtime 校准时钟：HTTP Date 头只有秒级精度，
+        # 误差可达 ±0.5 秒，而卡点抢票对误差非常敏感
+        if isinstance(payload, dict):
+            data_block = payload.get("data")
+            if isinstance(data_block, dict):
+                now = data_block.get("nowtime")
+                # 只用快速响应的样本，慢请求的中点估计会偏
+                if now and (t1 - t0) < 0.5:
+                    ts = parse_server_time(str(now))
+                    if ts is not None:
+                        self.offset = ts - (t0 + t1) / 2.0
+
         return payload
 
     # ------------------------------------------------------------------ 时钟同步
 
     def sync_time(self) -> float:
-        """用 HTTP Date 头估算服务端时间偏移（取请求往返中点）。"""
+        """校准服务端时间偏移。
+
+        优先用列表接口返回的 `nowtime`（微秒级，误差约 RTT/2）；
+        HTTP `Date` 头只有秒级精度，误差可达 ±0.5 秒，仅作兜底。
+        """
+        try:
+            self.list_lectures(page=1, page_size=1)
+            if self.offset:
+                return self.offset
+        except (ApiError, requests.RequestException):
+            pass
+
         t0 = time.time()
         try:
             resp = self.session.head(BASE + "/", timeout=self.timeout)
