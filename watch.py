@@ -206,6 +206,8 @@ def grab(
     deadline = api.now() + (args.patience if target_ts is not None else args.now_patience)
     attempt = 0
     soft_fail = 0
+    # 卡点场景要一直试到 patience 用完；普通捡漏限制次数，避免空转
+    soft_cap = 200 if target_ts is not None else 12
     while api.now() < deadline:
         attempt += 1
         try:
@@ -231,7 +233,7 @@ def grab(
             # 开放瞬间的通用拒绝：继续试，别放弃
             if "重新进入详情页" in text:
                 soft_fail += 1
-                if soft_fail >= 12:
+                if soft_fail >= soft_cap:
                     return "error", text
                 time.sleep(args.interval)
                 continue
@@ -264,7 +266,7 @@ def grab(
         # 结果脚本直接停手，名额随即被抢光。这里要一直重试到 patience 用完。
         if "重新进入详情页" in msg:
             soft_fail += 1
-            if soft_fail >= 30:
+            if soft_fail >= soft_cap:
                 return "error", msg
             time.sleep(args.interval)
             continue
@@ -328,10 +330,10 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         return
     # 反复"已满"的场次会一直挂在「有余位」列表里，退避时间逐次拉长，
     # 避免每秒空刷（2026-12-02 10:00 那场就刷了 20 分钟）
-    gap = args.retry_gap
+    # 「有余位」的场次每秒都试一次（主循环 1 秒一轮）；退避只用于冷场
+    # 连续失败后的冷却，避免"已满"计数把它拖成几十秒才动一次
+    gap = 1.0 if status == 1 else args.retry_gap
     full_count = int(rec.get("full_count") or 0)
-    if full_count:
-        gap = min(5 * (2 ** min(full_count, 5)), 120)
     if time.time() - float(rec.get("last_try") or 0) < gap:
         return
 
@@ -413,7 +415,7 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         # 否则这种"列表显示有余位、提交说已满"的场次会被每秒刷一次
         entry["full_count"] = full_count + 1
         entry["last_try"] = time.time()
-        log.info("《%s》已满（连续 %d 次），%.0fs 后再试", title, full_count + 1, min(5 * (2 ** min(full_count + 1, 5)), 120))
+        log.info("《%s》已满（连续 %d 次），%.0fs 后再试", title, full_count + 1, min(5 * (2 ** min(full_count + 1, 4)), 60))
     else:
         entry["result"] = result
         log.info("《%s》本次未成功：%s（%s）", title, result, detail)
@@ -578,8 +580,16 @@ def main(argv: list[str] | None = None) -> int:
                 api_born = time.time()
 
             # 有余位：能报就报，顺带捡漏（院级已满的讲座一旦有人退就在这里冒出来）
-            for row in fetch_all(api, status=1, time_filter=0, class_level=args.level):
+            open_rows = fetch_all(api, status=1, time_filter=0, class_level=args.level)
+            open_ids = {str(r.get("DataId")) for r in open_rows}
+            for row in open_rows:
                 handle_row(api, row, args, state)
+
+            # 不在「有余位」列表里的场次说明确实满了；等它下次重新出现，
+            # 就是新的放号机会，把退避计数清零，别拿旧账拖慢捡漏
+            for did, rec in state["lectures"].items():
+                if rec.get("result") == "full" and did not in open_ids and rec.get("full_count"):
+                    rec["full_count"] = 0
 
             # 未开始：登记卡点（同样只登记目标级别）
             if time.time() >= next_slow:
