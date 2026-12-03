@@ -205,6 +205,7 @@ def grab(
 
     deadline = api.now() + (args.patience if target_ts is not None else args.now_patience)
     attempt = 0
+    soft_fail = 0
     while api.now() < deadline:
         attempt += 1
         try:
@@ -222,6 +223,13 @@ def grab(
             if "'status': 9" in text or "已报名" in text:
                 return "registered", text
             if any(w in text for w in NOT_START_WORDS):
+                time.sleep(args.interval)
+                continue
+            # 开放瞬间的通用拒绝：继续试，别放弃
+            if "重新进入详情页" in text:
+                soft_fail += 1
+                if soft_fail >= 30:
+                    return "error", text
                 time.sleep(args.interval)
                 continue
             log.warning("取报名凭证失败（第 %d 次）：%s", attempt, text)
@@ -248,10 +256,15 @@ def grab(
             return "out_of_scope", msg
         if any(w in msg for w in FULL_WORDS):
             return "full", msg
-        # "报名失败！请重新进入详情页" 是名额被抢走时的措辞，按已满处理，
-        # 等它重新出现在「有余位」列表里再抢
+        # "报名失败！请重新进入详情页" 在开放瞬间是"还差一点 / 凭证刚失效"的通用拒绝，
+        # 不能当作已满直接放弃——2026-12-03 09:00 那场就是因为早了 20ms 被这句拒绝，
+        # 结果脚本直接停手，名额随即被抢光。这里要一直重试到 patience 用完。
         if "重新进入详情页" in msg:
-            return "full", msg
+            soft_fail += 1
+            if soft_fail >= 30:
+                return "error", msg
+            time.sleep(args.interval)
+            continue
         if any(w in msg for w in ENDED_WORDS):
             return "ended", msg
         if any(w in msg for w in NOT_START_WORDS):
