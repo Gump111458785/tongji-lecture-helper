@@ -233,6 +233,9 @@ def grab(
             # 开放瞬间的通用拒绝：继续试，别放弃
             if "重新进入详情页" in text:
                 soft_fail += 1
+                # 非卡点场景：这种"业务拒绝"说明状态已过期，试 3 次就冷却
+                if target_ts is None and soft_fail >= 3:
+                    return "business", text
                 if soft_fail >= soft_cap:
                     return "error", text
                 time.sleep(args.interval)
@@ -266,6 +269,8 @@ def grab(
         # 结果脚本直接停手，名额随即被抢光。这里要一直重试到 patience 用完。
         if "重新进入详情页" in msg:
             soft_fail += 1
+            if target_ts is None and soft_fail >= 3:
+                return "business", msg
             if soft_fail >= soft_cap:
                 return "error", msg
             time.sleep(args.interval)
@@ -333,6 +338,9 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
     # 「有余位」的场次每秒都试一次（主循环 1 秒一轮）；退避只用于冷场
     # 连续失败后的冷却，避免"已满"计数把它拖成几十秒才动一次
     gap = 1.0 if status == 1 else args.retry_gap
+    if rec.get("result") == "business":
+        # 业务层已明确拒绝（列表状态过期），冷却 30 秒，别每秒敲
+        gap = 30.0
     full_count = int(rec.get("full_count") or 0)
     if time.time() - float(rec.get("last_try") or 0) < gap:
         return
@@ -409,6 +417,10 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
     elif result == "dry_run":
         entry["result"] = "dry_run"
         log.info("（dry-run）《%s》：%s", title, detail)
+    elif result == "business":
+        entry["result"] = "business"
+        entry["last_try"] = time.time()
+        log.info("《%s》业务拒绝（列表状态已过期），30 秒后再看", title)
     elif result == "full":
         entry["result"] = "full"
         # 记下连续"已满"次数，让下一次尝试逐级退避（5s→10s→…→120s），
