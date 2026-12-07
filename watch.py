@@ -186,6 +186,21 @@ def is_auth_error(text: str) -> bool:
     return any(hint in text for hint in AUTH_HINTS)
 
 
+def refresh_detail(api: TjLecture, data_id: str) -> None:
+    """重新拉一次详情页（对应前端的"退出详情页再重进"）。
+
+    站点的报名上下文绑定在"进入详情页"这个动作上；一次提交失败后，
+    必须重新进入详情页才能再次报名，否则会一直返回
+    "报名失败！请重新进入详情页"。
+    """
+    try:
+        api.detail(data_id)
+    except TokenExpired:
+        raise
+    except (ApiError, OSError):
+        pass
+
+
 def grab(
     api: TjLecture,
     data_id: str,
@@ -202,7 +217,6 @@ def grab(
             if remain <= 0:
                 break
             time.sleep(min(remain, 30.0))
-
     deadline = api.now() + (args.patience if target_ts is not None else args.now_patience)
     attempt = 0
     soft_fail = 0
@@ -233,6 +247,9 @@ def grab(
             # 开放瞬间的通用拒绝：继续试，别放弃
             if "重新进入详情页" in text:
                 soft_fail += 1
+                # 站点要求"退出详情页重进"才能再次报名：这里重新拉一次详情，
+                # 让服务端重建报名上下文，否则会一直在同一个失效状态里打转
+                refresh_detail(api, data_id)
                 # 非卡点场景：这种"业务拒绝"说明状态已过期，试 3 次就冷却
                 if target_ts is None and soft_fail >= 3:
                     return "business", text
@@ -269,6 +286,8 @@ def grab(
         # 结果脚本直接停手，名额随即被抢光。这里要一直重试到 patience 用完。
         if "重新进入详情页" in msg:
             soft_fail += 1
+            # 同样要"重进详情页"才能再报
+            refresh_detail(api, data_id)
             if target_ts is None and soft_fail >= 3:
                 return "business", msg
             if soft_fail >= soft_cap:
