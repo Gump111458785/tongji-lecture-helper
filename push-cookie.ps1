@@ -43,6 +43,7 @@ function Invoke-Cmd {
 }
 
 $sshOpt = @('-n', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+    '-o', 'StrictHostKeyChecking=yes',
     '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2')
 
 Log '[*] 0/2 检查服务器是否需要新 cookie ...'
@@ -68,6 +69,7 @@ if ($LASTEXITCODE -ne 0) {
 Log '[*] 2/2 推送到服务器 ...'
 $push = Invoke-Cmd -Exe 'scp' -Seconds 120 `
     -ArgList (@('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+        '-o', 'StrictHostKeyChecking=yes',
         '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
         '-P', $port, (Join-Path $here 'cookie.txt'), "${remote}:/ics2/tj-lecture/cookie.txt"))
 if (-not $push.Done) {
@@ -78,6 +80,10 @@ if ($push.ExitCode -ne 0) {
     Log '[x] 推送失败：检查 SSH 是否可连'
     exit 1
 }
+
+# scp 可能把文件权限还原成 644，推完立刻收紧
+$null = Invoke-Cmd -Exe 'ssh' -Seconds 30 `
+    -ArgList ($sshOpt + @('-p', $port, $remote, 'chmod 600 /ics2/tj-lecture/cookie.txt /ics2/tj-lecture/watch-state.json /ics2/tj-lecture/skip.txt /ics2/tj-lecture/*.log 2>/dev/null; chmod 700 /ics2/tj-lecture/traces /ics2/tj-lecture 2>/dev/null; true'))
 
 Log '[ok] 已推送，服务器守护会在 5 分钟内自动加载'
 exit 0

@@ -17,3 +17,4 @@ traces/
 .venv/
 __pycache__/
 *.pyc
+ui*.png

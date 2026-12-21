@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""同济讲堂助手 —— 把 cookie 续期/推送、守护控制、日志与参数放进一个界面。
+"""同济讲堂助手 —— cookie 续期/推送、守护控制、日志与参数的桌面前台。
 
-直接双击（用 pythonw 启动，不会出现控制台窗口）：
+直接双击（pythonw 启动，不会出现控制台窗口）：
     pythonw.exe tjh_app.py
-
 后台每小时自动检查（计划任务用 pythonw 运行，同样无窗口）：
     pythonw.exe tjh_app.py --auto
 """
@@ -22,6 +21,9 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+ASSETS = ROOT / "assets"
+ICON_ICO = ASSETS / "tjh.ico"
+ICON_PNG = ASSETS / "tjh.png"
 COOKIE = ROOT / "cookie.txt"
 PUSH_LOG = ROOT / "push.log"
 SKIP = ROOT / "skip.txt"
@@ -33,6 +35,12 @@ REMOTE_DIR = "/ics2/tj-lecture"
 FLAG = f"{REMOTE_DIR}/NEED_COOKIE"
 SSH_OPTS = [
     "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+    "-o", "StrictHostKeyChecking=yes",
+    "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
+]
+SCP_OPTS = [
+    "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+    "-o", "StrictHostKeyChecking=yes",
     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
 ]
 SSH = shutil.which("ssh") or "ssh"
@@ -42,6 +50,7 @@ PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 PYTHONW = ROOT / ".venv" / "Scripts" / "pythonw.exe"
 TASK_NAME = "TJLectureCookiePush"
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+SECRET_RE = re.compile(r"(PG\.ASP\.(?:Session|WeiXinCode)\.ID\s*=\s*)[^\s;]+")
 
 
 def stamp() -> str:
@@ -54,6 +63,16 @@ def append_log(path: Path, msg: str) -> None:
             f.write(f"{stamp()} {msg}\n")
     except OSError:
         pass
+
+
+def mask_secret(text: str) -> str:
+    """抹掉会话凭证，任何展示/日志都先走这里。"""
+    return SECRET_RE.sub(r"\1…", text or "")
+
+
+def session_short(text: str) -> str:
+    m = re.search(r"PG\.ASP\.Session\.ID=([0-9a-fA-F]{8})", text or "")
+    return (m.group(1) + "…") if m else "—"
 
 
 def run(cmd: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
@@ -74,20 +93,45 @@ def ssh(command: str, timeout: float = 30) -> subprocess.CompletedProcess:
 
 
 def scp(local: Path, remote_path: str, timeout: float = 120) -> subprocess.CompletedProcess:
-    args = [
-        "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2",
-        "-P", SSH_PORT, str(local), f"{SSH_HOST}:{remote_path}",
-    ]
-    return run([SCP] + args, timeout=timeout)
+    return run([SCP] + SCP_OPTS + ["-P", SSH_PORT, str(local), f"{SSH_HOST}:{remote_path}"], timeout=timeout)
+
+
+def harden_local_cookie() -> None:
+    """Windows 上只允许当前用户、SYSTEM、管理员读取 cookie.txt。"""
+    if os.name != "nt" or not COOKIE.exists():
+        return
+    ps = (
+        "$sid=(New-Object System.Security.Principal.WindowsIdentity).User.Value; "
+        f"icacls '{COOKIE}' /inheritance:r /grant:r \"*$sid:F\" "
+        "\"*S-1-5-18:F\" \"*S-1-5-32-544:F\" | Out-Null"
+    )
+    try:
+        run([POWERSHELL, "-NoProfile", "-Command", ps], timeout=20)
+    except Exception:
+        pass
+
+
+def harden_remote() -> None:
+    """scp 之后重新收紧服务器凭证/日志权限（scp 可能把 cookie.txt 变成 644）。"""
+    cmd = (
+        f"chmod 600 {REMOTE_DIR}/cookie.txt {REMOTE_DIR}/watch-state.json "
+        f"{REMOTE_DIR}/skip.txt {REMOTE_DIR}/*.log 2>/dev/null; "
+        f"chmod 700 {REMOTE_DIR}/traces {REMOTE_DIR} 2>/dev/null; true"
+    )
+    try:
+        ssh(cmd, timeout=20)
+    except Exception:
+        pass
 
 
 def refresh_cookie(timeout: float = 300) -> subprocess.CompletedProcess:
-    return run(
+    result = run(
         [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass",
          "-File", str(ROOT / "refresh-cookie.ps1")],
         timeout=timeout,
     )
+    harden_local_cookie()
+    return result
 
 
 def auto_check(force: bool = False) -> int:
@@ -118,7 +162,7 @@ def auto_check(force: bool = False) -> int:
         tail = ((rr.stdout or "") + (rr.stderr or "")).strip().splitlines()
         append_log(PUSH_LOG, "[x] 续期失败：微信里可能还没重新登录，先在电脑微信打开一次讲座页")
         for line in tail[-3:]:
-            append_log(PUSH_LOG, f"    {line[:200]}")
+            append_log(PUSH_LOG, f"    {mask_secret(line)[:200]}")
         return 1
 
     append_log(PUSH_LOG, "[*] 2/2 推送到服务器 ...")
@@ -130,7 +174,27 @@ def auto_check(force: bool = False) -> int:
     if sp.returncode != 0:
         append_log(PUSH_LOG, "[x] 推送失败：检查 SSH 是否可连")
         return 1
+    harden_remote()
     append_log(PUSH_LOG, "[ok] 已推送，服务器守护会在 5 分钟内自动加载")
+    return 0
+
+
+def force_push_existing() -> int:
+    """不重新提取，直接把当前 cookie.txt 推到服务器。"""
+    append_log(PUSH_LOG, "[*] 强制推送当前本地 cookie ...")
+    if not COOKIE.exists():
+        append_log(PUSH_LOG, "[x] 本地没有 cookie.txt")
+        return 1
+    try:
+        sp = scp(COOKIE, f"{REMOTE_DIR}/cookie.txt")
+    except subprocess.TimeoutExpired:
+        append_log(PUSH_LOG, "[x] scp 120 秒无响应，推送失败")
+        return 1
+    if sp.returncode != 0:
+        append_log(PUSH_LOG, "[x] 推送失败：检查 SSH 是否可连")
+        return 1
+    harden_remote()
+    append_log(PUSH_LOG, "[ok] 已推送当前 cookie")
     return 0
 
 
@@ -152,13 +216,30 @@ Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger $trigger
 
 
 def apply_params(level: str, poll: str, lead: str, interval: str) -> subprocess.CompletedProcess:
-    int(level), float(poll), float(lead), float(interval)  # 先校验
+    lv = int(level)
+    if lv not in (0, 1, 2):
+        raise ValueError("level 只能是 0/1/2")
+    pv, lv2, iv = float(poll), float(lead), float(interval)
+    if not (0.2 <= pv <= 60) or not (0 <= lv2 <= 10) or not (0.02 <= iv <= 5):
+        raise ValueError("参数超出允许范围")
     cmd = (
         "sed -i 's#^ExecStart=.*#ExecStart=/usr/bin/python3 /ics2/tj-lecture/watch.py "
-        f"--level {int(level)} --poll {float(poll)} --lead {float(lead)} --interval {float(interval)}"
+        f"--level {lv} --poll {pv} --lead {lv2} --interval {iv}"
         "#' /etc/systemd/system/tj-lecture.service && systemctl daemon-reload && systemctl restart tj-lecture"
     )
     return ssh(cmd, timeout=30)
+
+
+def validate_skip_text(text: str) -> tuple[bool, str]:
+    if len(text) > 20000:
+        return False, "名单超过 20000 字符"
+    for i, line in enumerate(text.splitlines(), 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", s):
+            return False, f"第 {i} 行不是 32 位 DataId：{s[:24]}"
+    return True, ""
 
 
 def load_skip_from_server() -> str:
@@ -167,6 +248,9 @@ def load_skip_from_server() -> str:
 
 
 def save_skip_to_server(text: str) -> subprocess.CompletedProcess:
+    ok, why = validate_skip_text(text)
+    if not ok:
+        raise ValueError(why)
     SKIP.write_text(text, encoding="utf-8")
     return scp(SKIP, f"{REMOTE_DIR}/skip.txt")
 
@@ -178,9 +262,17 @@ def local_cookie_info() -> str:
         head = COOKIE.read_text(encoding="utf-8", errors="replace").strip()
         mtime = datetime.fromtimestamp(COOKIE.stat().st_mtime)
         expire = datetime.fromtimestamp(COOKIE.stat().st_mtime + 86400)
-        return f"{head[:44]}… 提取于 {mtime:%m-%d %H:%M}，约 {expire:%m-%d %H:%M} 到期"
+        return f"{session_short(head)} · {mtime:%m-%d %H:%M} 提取 · 约 {expire:%m-%d %H:%M} 到期"
     except OSError as exc:
         return f"读取失败：{exc}"
+
+
+def _tail(path: Path, n: int) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-n:])
+    except OSError:
+        return ""
 
 
 def status_snapshot() -> dict:
@@ -213,18 +305,11 @@ def status_snapshot() -> dict:
         for key in ("STATE", "ENABLED", "NEED", "RCOOKIE", "EXEC"):
             if line.startswith(key + "="):
                 data[key] = line.split("=", 1)[1].strip()
+    data["RCOOKIE"] = session_short(data.get("RCOOKIE", ""))
     data["LOG"] = "\n".join(log_lines)
     data["LOCAL_COOKIE"] = local_cookie_info()
     data["PUSH_TAIL"] = _tail(PUSH_LOG, 1)
     return data
-
-
-def _tail(path: Path, n: int) -> str:
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return "\n".join(lines[-n:])
-    except OSError:
-        return ""
 
 
 def remote_trace_tail() -> str:
@@ -243,120 +328,459 @@ def remote_trace_tail() -> str:
 
 def run_gui() -> int:
     import tkinter as tk
-    from tkinter import ttk, scrolledtext
+    from tkinter import ttk, messagebox
+
+    if os.name == "nt":
+        import ctypes
+
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
 
     root = tk.Tk()
-    root.title("同济讲堂助手")
-    root.geometry("1000x720")
-    root.minsize(860, 600)
-    root.option_add("*Font", ("Microsoft YaHei UI", 10))
+    S = max(1.0, root.winfo_fpixels("1i") / 96.0)
 
-    q: "queue.Queue[tuple]" = queue.Queue()
-    busy = {"n": 0}
+    def px(v: float) -> int:
+        return max(1, int(round(v * S)))
 
-    status_vars = {
-        "server": tk.StringVar(value="—"),
-        "enabled": tk.StringVar(value="—"),
-        "need": tk.StringVar(value="—"),
-        "remote_cookie": tk.StringVar(value="—"),
-        "local_cookie": tk.StringVar(value="—"),
-        "push": tk.StringVar(value="—"),
-        "params": tk.StringVar(value="—"),
+    C = {
+        "ink": "#0E1720",
+        "panel": "#15212D",
+        "panel2": "#1B2A38",
+        "raised": "#243647",
+        "line": "#2A3C4B",
+        "paper": "#EAE4D6",
+        "muted": "#93A1AE",
+        "dim": "#6E7E8C",
+        "brass": "#C8A24A",
+        "brass_hi": "#E0BC63",
+        "red": "#D0533F",
+        "red_bg": "#3A2128",
+        "red_line": "#6B2E38",
+        "green": "#5FA37A",
+    }
+    F = {
+        "display": ("华文中宋", 22),
+        "body": ("微软雅黑", 10),
+        "body_bold": ("微软雅黑", 10, "bold"),
+        "small": ("微软雅黑", 9),
+        "section": ("微软雅黑", 10, "bold"),
+        "data": ("Cascadia Mono", 9),
     }
 
-    # ---- 顶部状态
-    top = ttk.LabelFrame(root, text="状态", padding=10)
-    top.pack(fill="x", padx=10, pady=(10, 4))
-    fields = [
-        ("服务器服务", "server"), ("开机自启", "enabled"), ("待更新标记", "need"),
-        ("服务器 cookie", "remote_cookie"), ("本地会话", "local_cookie"),
-        ("上次自动检查", "push"), ("当前参数", "params"),
-    ]
-    for i, (label, key) in enumerate(fields):
-        ttk.Label(top, text=label + "：").grid(row=i // 2, column=(i % 2) * 2, sticky="e", padx=(0, 4), pady=2)
-        ttk.Label(top, textvariable=status_vars[key], wraplength=380).grid(
-            row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 20), pady=2)
+    class FlatButton(tk.Button):
+        STYLES = {
+            "primary": (C["brass"], C["ink"], C["brass_hi"], C["brass_hi"]),
+            "secondary": (C["panel2"], C["paper"], C["raised"], C["line"]),
+            "ghost": (C["ink"], C["muted"], C["panel"], C["ink"]),
+            "danger": (C["panel2"], C["red"], C["red_bg"], C["red_line"]),
+        }
 
-    # ---- 操作按钮
-    bar = ttk.Frame(root, padding=(10, 0))
-    bar.pack(fill="x")
-    buttons = [
-        ("刷新状态", lambda: refresh_status()),
-        ("刷新并推送", lambda: do_auto(True)),
-        ("强制推送", lambda: do_auto(True)),
-        ("仅刷新 cookie", lambda: do_refresh_only()),
-        ("启动守护", lambda: do_service("start")),
-        ("停止守护", lambda: do_service("stop")),
-        ("修复计划任务(无窗口)", lambda: do_fix_task()),
-    ]
-    for text, cb in buttons:
-        ttk.Button(bar, text=text, command=cb).pack(side="left", padx=3, pady=4)
-    ttk.Button(bar, text="打开推送日志", command=lambda: open_path(PUSH_LOG)).pack(side="right", padx=3)
+        def __init__(self, master, kind: str = "secondary", **kw):
+            bg, fg, hover, border = self.STYLES[kind]
+            super().__init__(
+                master,
+                bg=bg, fg=fg, activebackground=hover, activeforeground=fg,
+                relief="flat", borderwidth=0, highlightthickness=1,
+                highlightbackground=border, highlightcolor=C["brass"],
+                font=F["body_bold"], cursor="hand2", padx=px(12), pady=px(7),
+                disabledforeground=C["dim"], **kw,
+            )
+            self._base_bg, self._hover_bg = bg, hover
+            self.bind("<Enter>", self._on_enter)
+            self.bind("<Leave>", self._on_leave)
 
-    # ---- Notebook
-    nb = ttk.Notebook(root)
-    nb.pack(fill="both", expand=True, padx=10, pady=(4, 4))
+        def _on_enter(self, _event=None):
+            if str(self["state"]) != "disabled":
+                self.configure(bg=self._hover_bg)
 
-    def make_text_tab(title: str) -> scrolledtext.ScrolledText:
-        frame = ttk.Frame(nb)
+        def _on_leave(self, _event=None):
+            if str(self["state"]) != "disabled":
+                self.configure(bg=self._base_bg)
+
+    class Tooltip:
+        def __init__(self, widget, text: str):
+            self.widget = widget
+            self.text = text
+            self.tip = None
+            self.scheduled = None
+            widget.bind("<Enter>", self._schedule, add="+")
+            widget.bind("<Leave>", self._hide, add="+")
+            widget.bind("<ButtonPress>", self._hide, add="+")
+
+        def _schedule(self, _event=None):
+            self.scheduled = self.widget.after(500, self._show)
+
+        def _show(self):
+            if self.tip or not self.text:
+                return
+            x = self.widget.winfo_rootx() + px(14)
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + px(8)
+            self.tip = tk.Toplevel(self.widget)
+            self.tip.wm_overrideredirect(True)
+            self.tip.wm_geometry(f"+{x}+{y}")
+            tk.Label(
+                self.tip, text=self.text, bg=C["paper"], fg=C["ink"],
+                font=F["small"], padx=px(9), pady=px(5), justify="left",
+                wraplength=px(340), relief="solid", bd=1,
+            ).pack()
+
+        def _hide(self, _event=None):
+            if self.scheduled:
+                self.widget.after_cancel(self.scheduled)
+                self.scheduled = None
+            if self.tip:
+                self.tip.destroy()
+                self.tip = None
+
+    root.title("同济讲堂助手")
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    w = min(px(1020), sw - px(40))
+    h = min(px(620), sh - px(90))
+    root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
+    root.minsize(900, 560)
+    root.configure(bg=C["ink"])
+    try:
+        if ICON_ICO.exists():
+            root.iconbitmap(str(ICON_ICO))
+    except tk.TclError:
+        pass
+    threading.Thread(target=harden_local_cookie, daemon=True).start()
+    threading.Thread(target=harden_remote, daemon=True).start()
+
+    q: "queue.Queue[tuple]" = queue.Queue()
+
+    # ---------------------------------------------------------------- 顶部
+    header = tk.Frame(root, bg=C["ink"])
+    header.pack(fill="x", padx=px(18), pady=(px(14), px(8)))
+    if ICON_PNG.exists():
+        try:
+            _icon = tk.PhotoImage(file=str(ICON_PNG))
+            icon_px = max(24, int(52 * S))
+            sub = max(1, int(round(_icon.width() / icon_px)))
+            root._icon = _icon.subsample(sub, sub)
+            tk.Label(header, image=root._icon, bg=C["ink"]).pack(side="left", padx=(0, px(12)))
+        except tk.TclError:
+            pass
+    title_box = tk.Frame(header, bg=C["ink"])
+    title_box.pack(side="left")
+    tk.Label(title_box, text="同济讲堂助手", bg=C["ink"], fg=C["paper"], font=F["display"]).pack(anchor="w")
+    tk.Label(title_box, text="同济高等讲堂 · 报名调度台", bg=C["ink"], fg=C["muted"], font=F["small"]).pack(anchor="w")
+
+    right_top = tk.Frame(header, bg=C["ink"])
+    right_top.pack(side="right", anchor="e")
+    pill = tk.Label(right_top, text="检查中", bg=C["panel2"], fg=C["muted"], font=F["body_bold"], padx=px(12), pady=px(6))
+    pill.pack(side="right")
+    tk.Label(right_top, text="F5 刷新", bg=C["ink"], fg=C["dim"], font=F["small"]).pack(side="right", padx=(0, px(12)))
+
+    # ---------------------------------------------------------------- 主体
+    body = tk.Frame(root, bg=C["ink"])
+    body.pack(fill="both", expand=True, padx=px(18), pady=(0, px(8)))
+    left = tk.Frame(body, bg=C["ink"], width=px(322))
+    left.pack(side="left", fill="y", padx=(0, px(14)))
+    left.pack_propagate(False)
+
+    def section(parent, text: str):
+        row = tk.Frame(parent, bg=C["ink"])
+        row.pack(fill="x", pady=(px(2), px(6)))
+        tk.Frame(row, bg=C["brass"], width=px(3), height=px(16)).pack(side="left", padx=(0, px(8)))
+        tk.Label(row, text=text, bg=C["ink"], fg=C["paper"], font=F["section"]).pack(side="left")
+
+    srv_var = tk.StringVar(value="—")
+    enabled_var = tk.StringVar(value="—")
+    need_var = tk.StringVar(value="—")
+    remote_var = tk.StringVar(value="—")
+    local_var = tk.StringVar(value="—")
+    push_var = tk.StringVar(value="—")
+    params_var = tk.StringVar(value="—")
+
+    section(left, "运行状态")
+
+    def ledger(label: str, var: tk.StringVar, wrap: int = 190):
+        row = tk.Frame(left, bg=C["ink"])
+        row.pack(fill="x", pady=px(3))
+        tk.Label(row, text=label, bg=C["ink"], fg=C["muted"], font=F["small"]).pack(side="left", anchor="n")
+        tk.Label(row, textvariable=var, bg=C["ink"], fg=C["paper"], font=F["small"],
+                 wraplength=px(wrap), justify="right", anchor="e").pack(side="right", anchor="e")
+        tk.Frame(left, bg=C["line"], height=1).pack(fill="x")
+
+    ledger("服务器服务", srv_var)
+    ledger("待更新标记", need_var)
+    ledger("服务器会话", remote_var)
+    ledger("本地会话", local_var, 190)
+    ledger("上次自动检查", push_var, 190)
+
+    tk.Label(left, text="SSH 主机密钥已固定 · cookie 权限已收紧", bg=C["ink"], fg=C["dim"], font=F["small"]).pack(anchor="w", pady=(px(6), px(14)))
+
+    section(left, "操作")
+
+    def do_auto(force: bool) -> None:
+        set_footer("正在续期/推送…")
+        worker(do_auto_worker, force)
+
+    def do_force_push() -> None:
+        set_footer("正在强制推送…")
+        worker(do_force_push_worker)
+
+    def do_refresh_only() -> None:
+        set_footer("正在刷新 cookie…")
+        worker(do_refresh_only_worker)
+
+    def do_service(action: str) -> None:
+        set_footer("正在操作服务…")
+        worker(do_service_worker, action)
+
+    def confirm_stop() -> None:
+        if messagebox.askyesno("停止守护", "停止服务器上的 tj-lecture 守护？"):
+            do_service("stop")
+
+    def do_fix_task() -> None:
+        set_footer("正在修复计划任务…")
+        worker(do_fix_task_worker)
+
+    def do_read_params() -> None:
+        set_footer("正在读取参数…")
+        worker(do_read_params_worker)
+
+    def do_apply_params() -> None:
+        set_footer("正在应用参数…")
+        worker(do_apply_params_worker)
+
+    def do_load_skip() -> None:
+        set_footer("正在读取跳过名单…")
+        worker(do_load_skip_worker)
+
+    def do_save_skip() -> None:
+        text = skip_text.get("1.0", "end").rstrip() + "\n"
+        ok, why = validate_skip_text(text)
+        if not ok:
+            messagebox.showerror("跳过名单", why)
+            return
+        set_footer("正在保存跳过名单…")
+        worker(do_save_skip_worker, text)
+
+    btn_grid = tk.Frame(left, bg=C["ink"])
+    btn_grid.pack(fill="x")
+    btn_grid.grid_columnconfigure(0, weight=1, uniform="btn")
+    btn_grid.grid_columnconfigure(1, weight=1, uniform="btn")
+    gap = px(3)
+
+    b_push = FlatButton(btn_grid, kind="primary", text="刷新并推送", command=lambda: do_auto(True))
+    b_push.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(7)))
+    Tooltip(b_push, "从电脑微信的 cookie 库提取新会话，并推送到服务器")
+
+    b_force = FlatButton(btn_grid, text="强制推送", command=do_force_push)
+    b_force.grid(row=1, column=0, sticky="ew", padx=(0, gap), pady=(0, px(7)))
+    Tooltip(b_force, "不重新提取，直接把本地 cookie.txt 推到服务器")
+    b_refresh = FlatButton(btn_grid, text="仅刷新 cookie", command=do_refresh_only)
+    b_refresh.grid(row=1, column=1, sticky="ew", padx=(gap, 0), pady=(0, px(7)))
+    Tooltip(b_refresh, "只从微信库提取新会话，不推送到服务器")
+
+    b_start = FlatButton(btn_grid, text="启动守护", command=lambda: do_service("start"))
+    b_start.grid(row=2, column=0, sticky="ew", padx=(0, gap), pady=(0, px(7)))
+    Tooltip(b_start, "在服务器上启动 tj-lecture 守护")
+    b_stop = FlatButton(btn_grid, kind="danger", text="停止守护", command=confirm_stop)
+    b_stop.grid(row=2, column=1, sticky="ew", padx=(gap, 0), pady=(0, px(7)))
+    Tooltip(b_stop, "在服务器上停止 tj-lecture 守护（会先确认）")
+
+    b_fix = FlatButton(btn_grid, kind="ghost", text="修复计划任务（无窗口）", command=do_fix_task)
+    b_fix.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, px(7)))
+    Tooltip(b_fix, "把每小时自动检查改为 pythonw 运行，不再弹出黑色终端窗口；需要管理员权限")
+
+    def show_help() -> None:
+        messagebox.showinfo(
+            "按钮说明",
+            "刷新并推送：从微信库提取新 cookie 并推送到服务器\n"
+            "强制推送：直接推送当前本地 cookie.txt\n"
+            "仅刷新 cookie：只提取，不推送\n"
+            "启动守护 / 停止守护：控制服务器上的 tj-lecture\n"
+            "修复计划任务：把每小时检查改为 pythonw（无窗口）运行，需要管理员\n"
+            "打开推送日志：查看 push.log\n"
+            "标签页：服务器日志、过程记录 trace、跳过名单、参数",
+        )
+
+    b_log = FlatButton(btn_grid, kind="ghost", text="打开推送日志", command=lambda: open_path(PUSH_LOG))
+    b_log.grid(row=4, column=0, sticky="ew", padx=(0, gap))
+    Tooltip(b_log, "打开 push.log，查看最近一次自动检查/续期的结果")
+    b_help = FlatButton(btn_grid, kind="ghost", text="按钮说明", command=show_help)
+    b_help.grid(row=4, column=1, sticky="ew", padx=(gap, 0))
+    Tooltip(b_help, "查看每个按钮和标签页的作用")
+
+    # ---------------------------------------------------------------- 右侧标签页
+    style = ttk.Style(root)
+    style.theme_use("clam")
+    style.configure("TNotebook", background=C["ink"], borderwidth=0,
+                    bordercolor=C["ink"], lightcolor=C["ink"], darkcolor=C["ink"])
+    style.configure("TNotebook.Tab", background=C["ink"], foreground=C["muted"],
+                    padding=(px(14), px(7)), font=F["body"], borderwidth=0,
+                    bordercolor=C["ink"], lightcolor=C["ink"], darkcolor=C["ink"])
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", C["panel"])],
+        foreground=[("selected", C["paper"])],
+        focuscolor=[("selected", C["panel"])],
+        lightcolor=[("selected", C["panel"])],
+        darkcolor=[("selected", C["panel"])],
+    )
+
+    right = tk.Frame(body, bg=C["ink"])
+    right.pack(side="left", fill="both", expand=True)
+    nb = ttk.Notebook(right)
+    nb.pack(fill="both", expand=True)
+
+    def tab(title: str):
+        frame = tk.Frame(nb, bg=C["panel"])
         nb.add(frame, text=title)
-        text = scrolledtext.ScrolledText(frame, wrap="word", font=("Consolas", 9), state="disabled")
-        text.pack(fill="both", expand=True, padx=4, pady=4)
-        return text
+        return frame
 
-    log_text = make_text_tab("服务器日志")
-    trace_text = make_text_tab("过程记录")
-    skip_text = make_text_tab("跳过名单")
-    skip_text.configure(state="normal")
+    def make_text(parent):
+        wrap = tk.Frame(parent, bg=C["panel"])
+        wrap.pack(fill="both", expand=True, padx=px(8), pady=(px(8), px(4)))
+        txt = tk.Text(
+            wrap, bg=C["panel2"], fg=C["paper"], insertbackground=C["paper"],
+            relief="flat", font=F["data"], wrap="word", padx=px(10), pady=px(8),
+            bd=0, highlightthickness=1, highlightbackground=C["line"],
+            highlightcolor=C["line"], spacing1=2,
+        )
+        sb = tk.Scrollbar(wrap, command=txt.yview, bg=C["panel2"], troughcolor=C["panel"],
+                          activebackground=C["muted"], relief="flat", width=px(10))
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        for tag, color in (("bad", C["red"]), ("good", C["green"]), ("dim", C["dim"])):
+            txt.tag_configure(tag, foreground=color)
+        return txt
 
-    # 参数页
-    param_frame = ttk.Frame(nb)
-    nb.add(param_frame, text="参数")
-    ttk.Label(param_frame, text="级别").grid(row=0, column=0, sticky="e", padx=6, pady=6)
+    def tab_button_bar(parent):
+        bar = tk.Frame(parent, bg=C["panel"])
+        bar.pack(fill="x", padx=px(8), pady=(0, px(8)))
+        return bar
+
+    log_frame = tab("服务器日志")
+    log_text = make_text(log_frame)
+    log_text.configure(state="disabled")
+    bar = tab_button_bar(log_frame)
+    b_log_refresh = FlatButton(bar, kind="ghost", text="刷新日志", command=lambda: refresh_status())
+    b_log_refresh.pack(side="left")
+    Tooltip(b_log_refresh, "重新拉取服务器最近的 watch.log")
+
+    trace_frame = tab("过程记录")
+    trace_text = make_text(trace_frame)
+    trace_text.configure(state="disabled")
+    bar = tab_button_bar(trace_frame)
+    b_trace_refresh = FlatButton(bar, kind="ghost", text="刷新记录", command=lambda: refresh_status())
+    b_trace_refresh.pack(side="left")
+    Tooltip(b_trace_refresh, "重新拉取今天的 traces/YYYY-MM-DD.jsonl")
+
+    skip_frame = tab("跳过名单")
+    skip_text = make_text(skip_frame)
+    skip_text.configure(highlightcolor=C["brass"])
+    bar = tab_button_bar(skip_frame)
+    b_load_skip = FlatButton(bar, kind="ghost", text="读取服务器名单", command=do_load_skip)
+    b_load_skip.pack(side="left", padx=(0, 6))
+    Tooltip(b_load_skip, "从服务器拉取 skip.txt 到编辑框")
+    b_save_skip = FlatButton(bar, kind="ghost", text="保存并推送", command=do_save_skip)
+    b_save_skip.pack(side="left", padx=(0, 6))
+    Tooltip(b_save_skip, "校验后保存到本机并推送到服务器")
+    tk.Label(bar, text="每行一个 DataId；# 开头为注释", bg=C["panel"], fg=C["dim"], font=F["small"]).pack(side="left")
+
+    param_frame = tab("参数")
+
+    def entry(parent, var: tk.StringVar, width: int = 12):
+        return tk.Entry(
+            parent, textvariable=var, width=width, bg=C["panel2"], fg=C["paper"],
+            insertbackground=C["paper"], relief="flat", highlightthickness=1,
+            highlightbackground=C["line"], highlightcolor=C["brass"],
+            font=F["data"],
+        )
+
     level_var = tk.StringVar(value="0")
-    ttk.Combobox(param_frame, textvariable=level_var, values=["0 全部", "1 校级", "2 院级"],
-                 state="readonly", width=10).grid(row=0, column=1, sticky="w")
-    ttk.Label(param_frame, text="poll").grid(row=1, column=0, sticky="e", padx=6)
+    tk.Label(param_frame, text="级别", bg=C["panel"], fg=C["muted"], font=F["small"]).grid(row=0, column=0, sticky="e", padx=(10, 6), pady=(10, 6))
+    lv = tk.Frame(param_frame, bg=C["panel"])
+    lv.grid(row=0, column=1, sticky="w", pady=(10, 6))
+    for val, label in (("0", "全部（校级+院级）"), ("1", "校级"), ("2", "院级")):
+        tk.Radiobutton(lv, text=label, value=val, variable=level_var, bg=C["panel"], fg=C["paper"],
+                       activebackground=C["panel"], activeforeground=C["paper"], selectcolor=C["panel2"],
+                       highlightthickness=0, font=F["small"]).pack(side="left", padx=(0, 12))
+
     poll_var = tk.StringVar(value="1")
-    ttk.Entry(param_frame, textvariable=poll_var, width=12).grid(row=1, column=1, sticky="w")
-    ttk.Label(param_frame, text="lead（提前秒数）").grid(row=2, column=0, sticky="e", padx=6, pady=6)
     lead_var = tk.StringVar(value="1.0")
-    ttk.Entry(param_frame, textvariable=lead_var, width=12).grid(row=2, column=1, sticky="w")
-    ttk.Label(param_frame, text="interval（重试间隔）").grid(row=3, column=0, sticky="e", padx=6)
     interval_var = tk.StringVar(value="0.1")
-    ttk.Entry(param_frame, textvariable=interval_var, width=12).grid(row=3, column=1, sticky="w")
-    ttk.Button(param_frame, text="读取服务器参数", command=lambda: do_read_params()).grid(row=0, column=2, padx=8)
-    ttk.Button(param_frame, text="应用并重启守护", command=lambda: do_apply_params()).grid(row=1, column=2, padx=8)
-    ttk.Label(param_frame, text="注：级别 0=校级+院级；应用会更新 systemd 的 ExecStart 并重启服务。",
-              foreground="#555").grid(row=4, column=0, columnspan=3, sticky="w", padx=6, pady=8)
+    for i, (label, var) in enumerate((("poll（秒）", poll_var), ("lead（提前秒数）", lead_var), ("interval（重试间隔）", interval_var)), start=1):
+        tk.Label(param_frame, text=label, bg=C["panel"], fg=C["muted"], font=F["small"]).grid(row=i, column=0, sticky="e", padx=(10, 6), pady=5)
+        entry(param_frame, var).grid(row=i, column=1, sticky="w", pady=5)
 
-    # 跳过名单按钮
-    skip_bar = ttk.Frame(nb)
-    nb.add(skip_bar, text="跳过名单操作")
-    ttk.Button(skip_bar, text="读取服务器名单", command=lambda: do_load_skip()).pack(side="left", padx=6, pady=8)
-    ttk.Button(skip_bar, text="保存并推送", command=lambda: do_save_skip()).pack(side="left", padx=6, pady=8)
-    ttk.Label(skip_bar, text="每行一个 DataId；# 开头为注释").pack(side="left", padx=6)
+    pb = tk.Frame(param_frame, bg=C["panel"])
+    pb.grid(row=0, column=2, rowspan=4, sticky="nw", padx=(14, 10), pady=(10, 6))
+    b_read_params = FlatButton(pb, kind="ghost", text="读取服务器参数", command=do_read_params)
+    b_read_params.pack(fill="x", pady=(0, 6))
+    Tooltip(b_read_params, "从服务器 systemd 单元读取当前 level/poll/lead/interval")
+    b_apply_params = FlatButton(pb, kind="ghost", text="应用并重启守护", command=do_apply_params)
+    b_apply_params.pack(fill="x")
+    Tooltip(b_apply_params, "把上面的参数写回 systemd 的 ExecStart 并重启 tj-lecture")
+    tk.Label(param_frame, text="参数只影响服务器守护；改动会立即重启服务并产生一次短暂停顿。",
+             bg=C["panel"], fg=C["dim"], font=F["small"]).grid(row=5, column=0, columnspan=3, sticky="w", padx=10, pady=8)
 
-    # ---- 底部状态栏
-    footer = ttk.Label(root, text="就绪", anchor="w", relief="sunken", padding=4)
+    # ---------------------------------------------------------------- 操作记录
+    activity_box = tk.Frame(root, bg=C["ink"])
+    activity_box.pack(fill="x", padx=px(18), pady=(0, px(6)))
+    sec = tk.Frame(activity_box, bg=C["ink"])
+    sec.pack(fill="x")
+    tk.Frame(sec, bg=C["brass"], width=3, height=16).pack(side="left", padx=(0, 8))
+    tk.Label(sec, text="操作记录", bg=C["ink"], fg=C["paper"], font=F["section"]).pack(side="left")
+    tk.Label(sec, text="本应用的动作会记录在这里，并写入 app.log", bg=C["ink"], fg=C["dim"], font=F["small"]).pack(side="left", padx=(12, 0))
+    activity_text = tk.Text(
+        activity_box, height=3, bg=C["panel"], fg=C["paper"], relief="flat",
+        font=F["data"], wrap="word", padx=px(10), pady=px(6), bd=0,
+        highlightthickness=1, highlightbackground=C["line"], highlightcolor=C["line"],
+    )
+    activity_text.pack(fill="x", pady=(5, 0))
+    for tag, color in (("bad", C["red"]), ("good", C["green"]), ("dim", C["dim"])):
+        activity_text.tag_configure(tag, foreground=color)
+    activity_text.configure(state="disabled")
+
+    footer = tk.Label(root, text="就绪", anchor="w", bg=C["ink"], fg=C["muted"],
+                      font=F["small"], padx=px(18), pady=px(4))
     footer.pack(fill="x", side="bottom")
 
     def set_footer(text: str) -> None:
         footer.configure(text=text)
         root.update_idletasks()
 
-    def append_text(widget, text: str, replace: bool = False) -> None:
+    def append_activity(text: str) -> None:
+        text = mask_secret(text)
+        append_log(APP_LOG, text)
+        tag = ""
+        if any(k in text for k in ("[x]", "失败", "异常", "超时")):
+            tag = "bad"
+        elif any(k in text for k in ("[ok]", "已推送", "成功", "已改为")):
+            tag = "good"
+        activity_text.configure(state="normal")
+        activity_text.insert("end", f"[{datetime.now():%H:%M:%S}] {text}\n", (tag,))
+        activity_text.see("end")
+        activity_text.configure(state="disabled")
+        set_footer(text.splitlines()[0][:120] if text else "就绪")
+
+    def fill_text(widget, text: str, replace: bool = True) -> None:
+        text = mask_secret(text)
         widget.configure(state="normal")
         if replace:
             widget.delete("1.0", "end")
-        widget.insert("end", text.rstrip() + "\n")
+        for line in (text or "").splitlines():
+            tag = ""
+            if any(k in line for k in ("ERROR", "WARNING", "失败", "已满", "业务拒绝", "异常")):
+                tag = "bad"
+            elif any(k in line for k in ("报名成功", "cookie 已恢复", "已推送")):
+                tag = "good"
+            elif "心跳" in line:
+                tag = "dim"
+            widget.insert("end", line + "\n", (tag,))
         widget.see("end")
         widget.configure(state="disabled")
-
-    def append_activity(text: str) -> None:
-        set_footer(text)
-        append_log(APP_LOG, text)
-        append_text(log_text, f"[{stamp()}] {text}")
 
     def open_path(path: Path) -> None:
         try:
@@ -376,15 +800,6 @@ def run_gui() -> int:
                 q.put(("err", fn.__name__, f"{type(exc).__name__}: {exc}"))
         threading.Thread(target=target, daemon=True).start()
 
-    def drain() -> None:
-        try:
-            while True:
-                kind, name, result = q.get_nowait()
-                handle_result(kind, name, result)
-        except queue.Empty:
-            pass
-        root.after(200, drain)
-
     def refresh_status() -> None:
         set_footer("正在刷新状态…")
         worker(fetch_status_worker)
@@ -399,22 +814,35 @@ def run_gui() -> int:
         if name == "fetch_status_worker":
             snap, trace = result
             if "error" in snap:
-                status_vars["server"].set("SSH 不可达")
+                srv_var.set("SSH 不可达")
+                pill.configure(text="离线", bg=C["red"], fg=C["paper"])
                 append_activity(f"[x] {snap['error']}")
                 return
-            status_vars["server"].set(snap.get("STATE", "—"))
-            status_vars["enabled"].set(snap.get("ENABLED", "—"))
-            status_vars["need"].set("⚠ 需要新 cookie" if snap.get("NEED") == "yes" else "无")
-            status_vars["remote_cookie"].set(snap.get("RCOOKIE", "—")[:60])
-            status_vars["local_cookie"].set(snap.get("LOCAL_COOKIE", "—"))
-            status_vars["push"].set(snap.get("PUSH_TAIL", "—"))
-            status_vars["params"].set((snap.get("EXEC", "—") or "").replace("ExecStart=", "")[:110])
-            append_text(log_text, snap.get("LOG", ""), replace=True)
-            append_text(trace_text, trace, replace=True)
-            set_footer(f"已刷新（{stamp()}）")
+            state = snap.get("STATE", "")
+            srv_var.set({"active": "运行中", "inactive": "已停止"}.get(state, state or "—"))
+            enabled_var.set({"enabled": "开", "disabled": "关"}.get(snap.get("ENABLED", ""), snap.get("ENABLED", "—")))
+            need = snap.get("NEED") == "yes"
+            need_var.set("需要新 cookie" if need else "无")
+            remote_var.set(snap.get("RCOOKIE", "—"))
+            local_var.set(snap.get("LOCAL_COOKIE", "—"))
+            push_var.set((snap.get("PUSH_TAIL", "—") or "—")[:80])
+            params_var.set((snap.get("EXEC", "—") or "").replace("ExecStart=", "")[:110])
+            if need:
+                pill.configure(text="需要新 cookie", bg=C["red"], fg=C["paper"])
+            elif state == "active":
+                pill.configure(text="运行中", bg=C["green"], fg=C["ink"])
+            elif state == "inactive":
+                pill.configure(text="已停止", bg=C["red"], fg=C["paper"])
+            else:
+                pill.configure(text="未知", bg=C["panel2"], fg=C["muted"])
+            fill_text(log_text, snap.get("LOG", ""))
+            fill_text(trace_text, trace)
+            set_footer(f"状态已刷新 {stamp()}")
         elif name == "do_auto_worker":
             append_activity(result)
             refresh_status()
+        elif name == "do_force_push_worker":
+            append_activity(result)
         elif name == "do_refresh_only_worker":
             append_activity(result)
         elif name == "do_service_worker":
@@ -437,71 +865,46 @@ def run_gui() -> int:
         else:
             append_activity(str(result))
 
-    def do_auto(force: bool) -> None:
-        set_footer("正在续期/推送…")
-        worker(do_auto_worker, force)
-
     def do_auto_worker(force: bool) -> str:
         rc = auto_check(force=force)
         tail = _tail(PUSH_LOG, 4)
         return ("推送完成" if rc == 0 else "推送未完成") + "\n" + tail
 
-    def do_refresh_only() -> None:
-        set_footer("正在刷新 cookie…")
-        worker(do_refresh_only_worker)
+    def do_force_push_worker() -> str:
+        rc = force_push_existing()
+        return ("强制推送完成" if rc == 0 else "强制推送未完成") + "\n" + _tail(PUSH_LOG, 3)
 
     def do_refresh_only_worker() -> str:
         try:
             r = refresh_cookie()
         except subprocess.TimeoutExpired:
             return "刷新超时"
-        text = ((r.stdout or "") + (r.stderr or "")).strip()
+        text = mask_secret(((r.stdout or "") + (r.stderr or "")).strip())
         return f"刷新退出码 {r.returncode}\n" + "\n".join(text.splitlines()[-8:])
-
-    def do_service(action: str) -> None:
-        set_footer("正在操作服务…")
-        worker(do_service_worker, action)
 
     def do_service_worker(action: str) -> str:
         r = ssh(f"systemctl {action} tj-lecture", timeout=30)
         return f"systemctl {action} → 退出码 {r.returncode} {(r.stderr or '').strip()[:80]}"
 
-    def do_fix_task() -> None:
-        set_footer("正在修复计划任务…")
-        worker(do_fix_task_worker)
-
     def do_fix_task_worker() -> str:
         r = fix_scheduled_task()
         if r.returncode == 0:
             return "计划任务已改为 pythonw --auto（无窗口）"
-        return ("计划任务修复失败：需要管理员权限。请右键「同济讲堂助手」→ 以管理员身份运行，"
-                "再点一次此按钮。" + ((r.stderr or "") + (r.stdout or "")).strip()[:120])
-
-    def do_apply_params() -> None:
-        set_footer("正在应用参数…")
-        worker(do_apply_params_worker)
+        return ("计划任务修复失败：需要管理员权限。请右键应用→以管理员身份运行后再点一次。"
+                + ((r.stderr or "") + (r.stdout or "")).strip()[:120])
 
     def do_apply_params_worker() -> str:
         try:
-            r = apply_params(level_var.get().split()[0], poll_var.get(), lead_var.get(), interval_var.get())
+            r = apply_params(level_var.get(), poll_var.get(), lead_var.get(), interval_var.get())
             return f"参数已应用（退出码 {r.returncode}）{(r.stderr or '').strip()[:100]}"
         except Exception as exc:  # noqa: BLE001
             return f"参数无效：{exc}"
 
     def fill_params(result) -> None:
         if isinstance(result, dict):
-            if "level" in result:
-                level_var.set(result["level"])
-            if "poll" in result:
-                poll_var.set(result["poll"])
-            if "lead" in result:
-                lead_var.set(result["lead"])
-            if "interval" in result:
-                interval_var.set(result["interval"])
-
-    def do_read_params() -> None:
-        set_footer("正在读取参数…")
-        worker(do_read_params_worker)
+            for key, var in (("level", level_var), ("poll", poll_var), ("lead", lead_var), ("interval", interval_var)):
+                if key in result:
+                    var.set(result[key])
 
     def do_read_params_worker() -> dict:
         r = ssh("grep '^ExecStart=' /etc/systemd/system/tj-lecture.service", timeout=20)
@@ -513,31 +916,33 @@ def run_gui() -> int:
                 out[key] = m.group(1)
         return out
 
-    def do_load_skip() -> None:
-        set_footer("正在读取跳过名单…")
-        worker(do_load_skip_worker)
-
-    def save_skip() -> None:
-        text = skip_text.get("1.0", "end").rstrip() + "\n"
-        return text
-
-    def do_save_skip() -> None:
-        set_footer("正在保存跳过名单…")
-        worker(do_save_skip_worker, save_skip())
+    def do_load_skip_worker() -> str:
+        return load_skip_from_server()
 
     def do_save_skip_worker(text: str) -> str:
         r = save_skip_to_server(text)
         return f"跳过名单已保存（退出码 {r.returncode}）"
 
-    root.after(200, drain)
-    root.after(100, refresh_status)
-    root.after(1000, do_read_params)  # 启动后读取一次参数
-
     def periodic_refresh() -> None:
         worker(fetch_status_worker)
         root.after(60000, periodic_refresh)
 
+    root.bind("<F5>", lambda _e: refresh_status())
+    root.after(200, lambda: None)
+    root.after(100, refresh_status)
+    root.after(1000, do_read_params)
     root.after(60000, periodic_refresh)
+
+    def drain() -> None:
+        try:
+            while True:
+                kind, name, result = q.get_nowait()
+                handle_result(kind, name, result)
+        except queue.Empty:
+            pass
+        root.after(150, drain)
+
+    root.after(150, drain)
     root.mainloop()
     return 0
 
@@ -554,11 +959,13 @@ def main(argv: list[str] | None = None) -> int:
     if "--status" in argv:
         snap = status_snapshot()
         for k, v in snap.items():
-            if k == "LOG":
+            if k in ("LOG", "PUSH_TAIL", "LOCAL_COOKIE"):
                 continue
-            print(f"{k}: {v}")
+            print(f"{k}: {mask_secret(str(v))}")
+        print("---- LOCAL ----")
+        print(mask_secret(snap.get("LOCAL_COOKIE", "")))
         print("---- LOG ----")
-        print(snap.get("LOG", ""))
+        print(mask_secret(snap.get("LOG", "")))
         return 0
     try:
         return run_gui()

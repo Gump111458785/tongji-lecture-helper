@@ -24,6 +24,18 @@
 界面里可以：刷新并推送 cookie、启停服务器守护、看服务器日志和 `traces/*.jsonl`、
 编辑跳过名单、调整级别/lead/interval 并重启守护。
 
+## 安全设计
+
+- 仓库不包含 `cookie.txt`、`token.txt`、状态、日志或 trace；已检查提交历史没有真实凭证。
+- SSH 固定主机密钥（`StrictHostKeyChecking=yes`），`known_hosts` 已含该服务器条目。
+- 本地 `cookie.txt` ACL 只保留当前用户、SYSTEM、管理员；服务器上 `cookie.txt`、状态、日志为 `600`，目录与 `traces` 为 `700`。
+- systemd 服务加了 `NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=full`、`ProtectHome=true`、`UMask=0077`。
+- 界面、`app.log`、`push.log` 展示会话时一律掩码；不记录完整 cookie/token。
+- 参数和跳过名单都做输入校验；跳过名单只接受 32 位 DataId。
+- 服务模式不再把日志同时写到 `stdout.log`（之前的 45MB 重复日志已清空），只保留会自截断的 `watch.log`。
+
+限制：微信 OAuth 的 cookie 必须能交给服务器使用，所以本机和服务器上仍是明文文件，安全性依赖 Windows 账户、SSH 密钥和服务器 root 权限。
+
 ---
 
 ## 它解决什么问题

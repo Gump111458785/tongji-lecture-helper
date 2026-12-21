@@ -103,10 +103,15 @@ def setup_logging() -> None:
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S")
     fh = logging.FileHandler(LOG_FILE, encoding="utf-8")
     fh.setFormatter(fmt)
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
+    handlers = [fh]
+    # systemd 服务已经用 StandardOutput 重定向；控制台再写一份会让 stdout.log
+    # 无限增长（曾涨到 45MB）。服务模式下只写 watch.log，本地手动运行才保留控制台。
+    if not os.environ.get("INVOCATION_ID"):
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        handlers.append(sh)
     log.setLevel(logging.INFO)
-    log.handlers = [fh, sh]
+    log.handlers = handlers
 
 
 def load_state() -> dict:
