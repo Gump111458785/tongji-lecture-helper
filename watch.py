@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from tjh import (  # noqa: E402
+    BASE,
     CN_TZ,
     DONE_WORDS,
     ENDED_WORDS,
@@ -55,6 +56,7 @@ LOG_FILE = ROOT / "watch.log"
 SKIP_FILE = ROOT / "skip.txt"
 COOKIE_FILE = ROOT / "cookie.txt"
 NEED_FLAG = ROOT / "NEED_COOKIE"
+TRACE_DIR = ROOT / "traces"
 LOG_MAX_BYTES = 2_000_000
 LOG_KEEP_LINES = 3000
 IS_WINDOWS = sys.platform == "win32"
@@ -65,6 +67,23 @@ SCOPE_WORDS = ("不在当前讲座报名范围内", "不在报名范围", "无�
 AUTH_HINTS = ("401", "nologin", "未登录", "登录超时", "登录态失效")
 
 log = logging.getLogger("watch")
+
+
+def trace(event: str, **fields) -> None:
+    """按天把每个动作写进 traces/YYYY-MM-DD.jsonl，用于事后逐轮分析卡点效率。"""
+    try:
+        TRACE_DIR.mkdir(exist_ok=True)
+        day = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+        rec = {
+            "t": round(time.time(), 3),
+            "ts": datetime.now(CN_TZ).strftime("%H:%M:%S.%f")[:-3],
+            "event": event,
+        }
+        rec.update(fields)
+        with (TRACE_DIR / f"{day}.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def trim_log() -> None:
@@ -201,7 +220,7 @@ def refresh_detail(api: TjLecture, data_id: str) -> None:
         pass
 
 
-def grab(
+def _grab_impl(
     api: TjLecture,
     data_id: str,
     args: argparse.Namespace,
@@ -212,11 +231,39 @@ def grab(
     结果: registered / out_of_scope / full / ended / not_open / error / timeout / dry_run
     """
     if target_ts is not None:
+        warmed = False
         while True:
             remain = target_ts - api.now()
             if remain <= 0:
                 break
+            # 卡点起跑前 1.5 秒发一个 HEAD，把 TCP/TLS 连接预热好，
+            # 避免等待 165 秒后第一次提交还要重新握手
+            if not warmed and remain <= 1.5:
+                t_w = time.time()
+                ok = False
+                try:
+                    api.session.head(BASE + "/", timeout=2)
+                    ok = True
+                except Exception:
+                    pass
+                trace(
+                    "warmup",
+                    data_id=data_id,
+                    ok=ok,
+                    ms=round((time.time() - t_w) * 1000, 1),
+                    offset=round(api.offset, 3),
+                )
+                warmed = True
+                continue
             time.sleep(min(remain, 30.0))
+    trace(
+        "start",
+        data_id=data_id,
+        target_ts=target_ts,
+        offset=round(api.offset, 3),
+        interval=args.interval,
+        patience=args.patience,
+    )
     deadline = api.now() + (args.patience if target_ts is not None else args.now_patience)
     attempt = 0
     soft_fail = 0
@@ -224,12 +271,23 @@ def grab(
     soft_cap = 200 if target_ts is not None else 12
     while api.now() < deadline:
         attempt += 1
+        t0 = time.time()
         try:
             code = api.set_credentials(data_id)
         except TokenExpired:
             raise
         except ApiError as exc:
             text = str(exc)
+            trace(
+                "attempt",
+                data_id=data_id,
+                n=attempt,
+                phase="set_credentials",
+                ok=False,
+                ms=round((time.time() - t0) * 1000, 1),
+                err=text[:220],
+                offset=round(api.offset, 3),
+            )
             if is_scope_error(text):
                 return "out_of_scope", text
             # status 8 / "已提交报名，等待结果"：服务端已有待定报名，别再重试
@@ -261,17 +319,42 @@ def grab(
             return "error", text
 
         if args.dry_run:
+            trace("attempt", data_id=data_id, n=attempt, phase="dry_run",
+                  ok=True, ms=round((time.time() - t0) * 1000, 1))
             return "dry_run", f"第 {attempt} 次：拿到报名凭证，dry-run 未提交"
 
+        t1 = time.time()
         try:
             resp = api.signup_with_code(code)
         except TokenExpired:
             raise
         except ApiError as exc:
+            trace(
+                "attempt",
+                data_id=data_id,
+                n=attempt,
+                phase="submit",
+                ok=False,
+                set_ms=round((t1 - t0) * 1000, 1),
+                submit_ms=round((time.time() - t1) * 1000, 1),
+                err=str(exc)[:220],
+            )
             return "error", str(exc)
 
         state = resp.get("state")
         msg = str(resp.get("msg") or "")
+        trace(
+            "attempt",
+            data_id=data_id,
+            n=attempt,
+            phase="submit",
+            ok=(state == "success"),
+            set_ms=round((t1 - t0) * 1000, 1),
+            submit_ms=round((time.time() - t1) * 1000, 1),
+            state=state,
+            msg=msg[:200],
+            offset=round(api.offset, 3),
+        )
         if state == "success":
             ok, text = api.wait_signup_result(data_id)
             return ("registered" if ok else "unknown"), text
@@ -302,6 +385,34 @@ def grab(
         return "error", msg or str(resp)
 
     return "timeout", f"共尝试 {attempt} 次仍未成功"
+
+
+def grab(
+    api: TjLecture,
+    data_id: str,
+    args: argparse.Namespace,
+    target_ts: float | None = None,
+) -> tuple[str, str]:
+    t_start = time.time()
+    try:
+        result, detail = _grab_impl(api, data_id, args, target_ts=target_ts)
+    except Exception as exc:
+        trace(
+            "result",
+            data_id=data_id,
+            result="exception",
+            detail=str(exc)[:200],
+            elapsed_ms=round((time.time() - t_start) * 1000, 1),
+        )
+        raise
+    trace(
+        "result",
+        data_id=data_id,
+        result=result,
+        detail=detail[:200],
+        elapsed_ms=round((time.time() - t_start) * 1000, 1),
+    )
+    return result, detail
 
 
 def load_skip() -> set[str]:
@@ -386,6 +497,7 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
             state["lectures"][data_id] = rec
             if prev_open != rec["open_at"]:
                 log.info("登记卡点：《%s》%s 报名开放 %s", title, data_id, rec["open_at"])
+                trace("armed", data_id=data_id, title=title, open_at=rec["open_at"])
             save_state(state)
             return
         if wait < -args.patience:
@@ -394,6 +506,8 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
             "进入卡点：《%s》%s（报名开放 %s，%+.0fs）",
             title, data_id, open_at.strftime("%Y-%m-%d %H:%M:%S"), wait,
         )
+        trace("arm_enter", data_id=data_id, title=title,
+              open_at=open_at.strftime("%Y-%m-%d %H:%M:%S"), wait_s=round(wait, 3))
         target_ts = open_at.timestamp() - args.lead
     else:
         return
@@ -440,6 +554,7 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         entry["result"] = "business"
         entry["last_try"] = time.time()
         log.info("《%s》业务拒绝（列表状态已过期），30 秒后再看", title)
+        trace("business_cooldown", data_id=data_id, title=title)
     elif result == "full":
         entry["result"] = "full"
         # 记下连续"已满"次数，让下一次尝试逐级退避（5s→10s→…→120s），
@@ -553,7 +668,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="提前多少秒开始提交（抵消 Date 头秒级精度的校准误差）")
     parser.add_argument("--patience", type=float, default=180.0, help="卡点后最多坚持秒数")
     parser.add_argument("--now-patience", type=float, default=20.0, help="已开放讲座单次尝试的坚持秒数")
-    parser.add_argument("--interval", type=float, default=0.25)
+    parser.add_argument("--interval", type=float, default=0.1,
+                        help="两次报名尝试之间的睡眠秒数（卡点抢票用）")
     parser.add_argument("--retry-gap", type=float, default=300.0, help="同一讲座两次尝试的最小间隔")
     parser.add_argument("--max-per-day", type=int, default=0, help="每天最多报名场次，0 不限")
     parser.add_argument("--heartbeat", type=float, default=600.0, help="心跳日志间隔秒数")
@@ -595,6 +711,9 @@ def main(argv: list[str] | None = None) -> int:
         args.poll, args.poll_slow, args.slow_poll, args.arm, args.dry_run,
     )
     log.info("直连模式：已清除代理环境变量，trust_env=False")
+    trace("config", poll=args.poll, poll_slow=args.poll_slow, slow_poll=args.slow_poll,
+          arm=args.arm, lead=args.lead, patience=args.patience, interval=args.interval,
+          level=args.level, once=args.once)
 
     while True:
         cycle_start = time.time()
@@ -644,6 +763,11 @@ def main(argv: list[str] | None = None) -> int:
                             "卡点唤醒：%s 将于 %s 扫描并进入卡点",
                             rec.get("title"),
                             datetime.fromtimestamp(wake, CN_TZ).strftime("%m-%d %H:%M:%S"),
+                        )
+                        trace(
+                            "wake",
+                            title=rec.get("title"),
+                            wake=datetime.fromtimestamp(wake, CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
                         )
 
             # 复核已报名的讲座，抓"当时成功、后来回滚"的假成功

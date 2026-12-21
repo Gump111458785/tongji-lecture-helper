@@ -11,6 +11,7 @@ NEED_COOKIE
 
 # 日志
 *.log
+traces/
 
 # 运行环境
 .venv/
