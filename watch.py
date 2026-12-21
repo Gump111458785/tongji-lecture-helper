@@ -529,8 +529,10 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
     # 连续失败后的冷却，避免"已满"计数把它拖成几十秒才动一次
     gap = 1.0 if status == 1 else args.retry_gap
     if rec.get("result") == "business":
-        # 业务层已明确拒绝（列表状态过期），冷却 30 秒，别每秒敲
-        gap = 30.0
+        # 业务拒绝（列表状态过期）：首次 5 秒后再试，之后 10/20/30 秒退避。
+        # 不要一上来就冷却 30 秒——捡漏时名额可能下一分钟就来。
+        n = max(1, int(rec.get("business_count") or 1))
+        gap = min(5 * (2 ** min(n - 1, 3)), 30)
     full_count = int(rec.get("full_count") or 0)
     if time.time() - float(rec.get("last_try") or 0) < gap:
         return
@@ -613,10 +615,14 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
     elif result == "business":
         entry["result"] = "business"
         entry["last_try"] = time.time()
-        log.info("《%s》业务拒绝（列表状态已过期），30 秒后再看", title)
-        trace("business_cooldown", data_id=data_id, title=title)
+        biz = int(rec.get("business_count") or 0) + 1
+        entry["business_count"] = biz
+        wait = min(5 * (2 ** min(biz - 1, 3)), 30)
+        log.info("《%s》业务拒绝（列表状态已过期），%d 秒后再看", title, wait)
+        trace("business_cooldown", data_id=data_id, title=title, wait=wait)
     elif result == "full":
         entry["result"] = "full"
+        entry.pop("business_count", None)
         # 记下连续"已满"次数，让下一次尝试逐级退避（5s→10s→…→120s），
         # 否则这种"列表显示有余位、提交说已满"的场次会被每秒刷一次
         entry["full_count"] = full_count + 1
@@ -798,8 +804,12 @@ def main(argv: list[str] | None = None) -> int:
             # 不在「有余位」列表里的场次说明确实满了；等它下次重新出现，
             # 就是新的放号机会，把退避计数清零，别拿旧账拖慢捡漏
             for did, rec in state["lectures"].items():
-                if rec.get("result") == "full" and did not in open_ids and rec.get("full_count"):
+                if did in open_ids:
+                    continue
+                if rec.get("full_count"):
                     rec["full_count"] = 0
+                if rec.get("business_count"):
+                    rec["business_count"] = 0
 
             # 未开始：登记卡点（同样只登记目标级别）
             if time.time() >= next_slow:
