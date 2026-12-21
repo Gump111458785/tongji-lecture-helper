@@ -27,9 +27,11 @@ import io
 import json
 import logging
 import os
+import queue
 import random
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -67,6 +69,7 @@ SCOPE_WORDS = ("不在当前讲座报名范围内", "不在报名范围", "无�
 AUTH_HINTS = ("401", "nologin", "未登录", "登录超时", "登录态失效")
 
 log = logging.getLogger("watch")
+TRACE_LOCK = threading.Lock()
 
 
 def trace(event: str, **fields) -> None:
@@ -80,8 +83,9 @@ def trace(event: str, **fields) -> None:
             "event": event,
         }
         rec.update(fields)
-        with (TRACE_DIR / f"{day}.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with TRACE_LOCK:
+            with (TRACE_DIR / f"{day}.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -353,6 +357,10 @@ def _grab_impl(
                     continue
                 # 开放瞬间的通用拒绝：继续试，别放弃
                 if "重新进入详情页" in text:
+                    # 开放前被拒是预期（还没到时间）；不要重进详情页，也不要丢预取 code
+                    if target_ts is not None and api.now() < target_ts + args.lead:
+                        time.sleep(args.interval)
+                        continue
                     soft_fail += 1
                     # 站点要求"退出详情页重进"才能再次报名：这里重新拉一次详情，
                     # 让服务端重建报名上下文，否则会一直在同一个失效状态里打转
@@ -426,6 +434,10 @@ def _grab_impl(
         # 不能当作已满直接放弃——2026-12-03 09:00 那场就是因为早了 20ms 被这句拒绝，
         # 结果脚本直接停手，名额随即被抢光。这里要一直重试到 patience 用完。
         if "重新进入详情页" in msg:
+            # 开放前被拒是预期（还没到时间）；保留预取 code，省掉重进详情页的往返
+            if target_ts is not None and api.now() < target_ts + args.lead:
+                time.sleep(args.interval)
+                continue
             soft_fail += 1
             # 同样要"重进详情页"才能再报；重进后旧 code 作废
             refresh_detail(api, data_id)
@@ -489,6 +501,8 @@ def load_skip() -> set[str]:
 
 SKIPS: set[str] = set()
 SKIP_MTIME = 0.0
+CARD_ACTIVE: set[str] = set()
+CARD_RESULTS: "queue.Queue[tuple]" = queue.Queue()
 
 
 def refresh_skips() -> None:
@@ -505,13 +519,83 @@ def refresh_skips() -> None:
         log.info("skip.txt 已加载 %d 条", len(SKIPS))
 
 
-def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict) -> None:
+def apply_result(state: dict, args: argparse.Namespace, data_id: str, title: str,
+                 result: str, detail: str) -> None:
+    entry = state["lectures"].setdefault(data_id, {"title": title})
+    entry["title"] = title
+    entry["detail"] = detail[:300]
+    entry["at"] = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    entry["last_try"] = time.time()
+
+    if result == "pending":
+        # 服务端说"已提交报名，等待结果"：视为已报名，等复核确认
+        entry["result"] = "registered"
+        entry.pop("last_try", None)
+        entry.pop("full_count", None)
+        entry.pop("business_count", None)
+        entry["verify_at"] = time.time() + args.verify_after
+        today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+        counters = state.setdefault("counters", {})
+        counters[today] = counters.get(today, 0) + 1
+        log.info("已提交（等待结果）：《%s》（%s）", title, detail[:120])
+    elif result in ("registered",):
+        entry["result"] = "registered"
+        entry.pop("last_try", None)
+        entry.pop("full_count", None)
+        entry.pop("business_count", None)
+        entry["verify_at"] = time.time() + args.verify_after
+        today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+        counters = state.setdefault("counters", {})
+        counters[today] = counters.get(today, 0) + 1
+        log.info("√ 报名成功：《%s》（%s）", title, detail)
+    elif result == "out_of_scope":
+        entry["result"] = "out_of_scope"
+        entry.pop("last_try", None)
+        entry.pop("business_count", None)
+        log.info("跳过《%s》：不在报名范围（%s）", title, detail)
+    elif result == "ended":
+        entry["result"] = "ended"
+        entry.pop("last_try", None)
+        entry.pop("business_count", None)
+        log.info("跳过《%s》：报名已结束", title)
+    elif result == "dry_run":
+        entry["result"] = "dry_run"
+        log.info("（dry-run）《%s》：%s", title, detail)
+    elif result == "business":
+        entry["result"] = "business"
+        entry["last_try"] = time.time()
+        entry.pop("full_count", None)
+        biz = int(entry.get("business_count") or 0) + 1
+        entry["business_count"] = biz
+        wait = min(5 * (2 ** min(biz - 1, 3)), 30)
+        log.info("《%s》业务拒绝（列表状态已过期），%d 秒后再看", title, wait)
+        trace("business_cooldown", data_id=data_id, title=title, wait=wait)
+    elif result == "full":
+        entry["result"] = "full"
+        entry.pop("business_count", None)
+        full_count = int(entry.get("full_count") or 0)
+        # 记下连续"已满"次数，让下一次尝试逐级退避（5s→10s→…→60s）
+        entry["full_count"] = full_count + 1
+        entry["last_try"] = time.time()
+        log.info("《%s》已满（连续 %d 次），%.0fs 后再试", title, full_count + 1,
+                 min(5 * (2 ** min(full_count + 1, 4)), 60))
+    else:
+        entry["result"] = result
+        log.info("《%s》本次未成功：%s（%s）", title, result, detail)
+
+    save_state(state)
+
+
+def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict,
+               due: list | None = None) -> None:
     data_id = str(row.get("DataId"))
     title = row.get("Cathedra") or ""
     status = row.get("LectureHallStatus")
     rec = state["lectures"].get(data_id) or {}
 
     if data_id in SKIPS:
+        return
+    if data_id in CARD_ACTIVE:
         return
     # 级别过滤兜底：列表行若带 ClassLevel，直接按它判断，防止接口忽略筛选参数
     level = row.get("ClassLevel")
@@ -533,7 +617,6 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         # 不要一上来就冷却 30 秒——捡漏时名额可能下一分钟就来。
         n = max(1, int(rec.get("business_count") or 1))
         gap = min(5 * (2 ** min(n - 1, 3)), 30)
-    full_count = int(rec.get("full_count") or 0)
     if time.time() - float(rec.get("last_try") or 0) < gap:
         return
 
@@ -570,69 +653,62 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict)
         )
         trace("arm_enter", data_id=data_id, title=title,
               open_at=open_at.strftime("%Y-%m-%d %H:%M:%S"), wait_s=round(wait, 3))
+        if due is not None:
+            due.append({
+                "data_id": data_id,
+                "title": title,
+                "target_ts": open_at.timestamp() - args.lead,
+            })
+            return
         target_ts = open_at.timestamp() - args.lead
     else:
         return
 
     result, detail = grab(api, data_id, args, target_ts=target_ts)
+    apply_result(state, args, data_id, title, result, detail)
 
-    entry = state["lectures"].setdefault(data_id, {"title": title})
-    entry["title"] = title
-    entry["detail"] = detail[:300]
-    entry["at"] = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    entry["last_try"] = time.time()
 
-    if result == "pending":
-        # 服务端说"已提交报名，等待结果"：视为已报名，等复核确认
-        entry["result"] = "registered"
-        entry.pop("last_try", None)
-        entry.pop("full_count", None)
-        entry["verify_at"] = time.time() + args.verify_after
-        today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
-        counters = state.setdefault("counters", {})
-        counters[today] = counters.get(today, 0) + 1
-        log.info("已提交（等待结果）：《%s》（%s）", title, detail[:120])
-    elif result in ("registered",):
-        entry["result"] = "registered"
-        entry.pop("last_try", None)
-        entry.pop("full_count", None)
-        entry["verify_at"] = time.time() + args.verify_after
-        today = datetime.now(CN_TZ).strftime("%Y-%m-%d")
-        counters = state.setdefault("counters", {})
-        counters[today] = counters.get(today, 0) + 1
-        log.info("√ 报名成功：《%s》（%s）", title, detail)
-    elif result == "out_of_scope":
-        entry["result"] = "out_of_scope"
-        entry.pop("last_try", None)
-        log.info("跳过《%s》：不在报名范围（%s）", title, detail)
-    elif result == "ended":
-        entry["result"] = "ended"
-        entry.pop("last_try", None)
-        log.info("跳过《%s》：报名已结束", title)
-    elif result == "dry_run":
-        entry["result"] = "dry_run"
-        log.info("（dry-run）《%s》：%s", title, detail)
-    elif result == "business":
-        entry["result"] = "business"
-        entry["last_try"] = time.time()
-        biz = int(rec.get("business_count") or 0) + 1
-        entry["business_count"] = biz
-        wait = min(5 * (2 ** min(biz - 1, 3)), 30)
-        log.info("《%s》业务拒绝（列表状态已过期），%d 秒后再看", title, wait)
-        trace("business_cooldown", data_id=data_id, title=title, wait=wait)
-    elif result == "full":
-        entry["result"] = "full"
-        entry.pop("business_count", None)
-        # 记下连续"已满"次数，让下一次尝试逐级退避（5s→10s→…→120s），
-        # 否则这种"列表显示有余位、提交说已满"的场次会被每秒刷一次
-        entry["full_count"] = full_count + 1
-        entry["last_try"] = time.time()
-        log.info("《%s》已满（连续 %d 次），%.0fs 后再试", title, full_count + 1, min(5 * (2 ** min(full_count + 1, 4)), 60))
-    else:
-        entry["result"] = result
-        log.info("《%s》本次未成功：%s（%s）", title, result, detail)
+def _card_worker(task: dict, api_obj: TjLecture, args: argparse.Namespace) -> None:
+    try:
+        r, d = grab(api_obj, task["data_id"], args, target_ts=task["target_ts"])
+    except Exception as exc:  # noqa: BLE001
+        r, d = "error", f"并发卡点异常：{exc}"
+    CARD_RESULTS.put((task, r, d))
 
-    save_state(state)
+
+def start_card_batch(due: list[dict], args: argparse.Namespace, state: dict) -> int:
+    """为到点的卡点启动后台线程；主循环继续跑，相邻开放时间也不会被阻塞。"""
+    if not due:
+        return 0
+    started = 0
+    for task in due:
+        did = task["data_id"]
+        if did in CARD_ACTIVE:
+            continue
+        try:
+            api_obj = make_api(args)
+            api_obj.sync_time()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("卡点并发：%s 创建连接失败：%s", task["title"], exc)
+            apply_result(state, args, did, task["title"], "error", f"创建连接失败：{exc}")
+            continue
+        CARD_ACTIVE.add(did)
+        t = threading.Thread(target=_card_worker, args=(task, api_obj, args), daemon=True)
+        t.start()
+        started += 1
+    if started:
+        log.info("卡点并发：%d 场进入窗口（后台线程）", started)
+    return started
+
+
+def drain_card_results(state: dict, args: argparse.Namespace) -> None:
+    while True:
+        try:
+            task, result, detail = CARD_RESULTS.get_nowait()
+        except queue.Empty:
+            return
+        CARD_ACTIVE.discard(task["data_id"])
+        apply_result(state, args, task["data_id"], task["title"], result, detail)
 
 
 def cookie_db_signature() -> float:
@@ -784,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         cycle_start = time.time()
         try:
+            drain_card_results(state, args)
             refresh_skips()
             if api is None:
                 api = make_api(args)
@@ -813,9 +890,12 @@ def main(argv: list[str] | None = None) -> int:
 
             # 未开始：登记卡点（同样只登记目标级别）
             if time.time() >= next_slow:
+                due: list[dict] = []
                 for row in fetch_all(api, status=3, time_filter=0, class_level=args.level):
-                    handle_row(api, row, args, state)
+                    handle_row(api, row, args, state, due=due)
                 next_slow = time.time() + args.slow_poll
+                if due:
+                    start_card_batch(due, args, state)
                 # 如果已登记的场次马上要开放，把下一次「未开始」扫描提前到卡点窗口内。
                 # 注意唤醒点必须落在 open-arm 之后：如果把扫描排在 open-arm-5，
                 # 那时 wait 还大于 arm，只登记不卡点，之后 next_slow 推到 +600s，
