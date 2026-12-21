@@ -718,7 +718,7 @@ def run_gui() -> int:
 
     poll_var = tk.StringVar(value="1")
     lead_var = tk.StringVar(value="1.0")
-    interval_var = tk.StringVar(value="0.1")
+    interval_var = tk.StringVar(value="0.05")
     for i, (label, var) in enumerate((("poll（秒）", poll_var), ("lead（提前秒数）", lead_var), ("interval（重试间隔）", interval_var)), start=1):
         tk.Label(param_frame, text=label, bg=C["panel"], fg=C["muted"], font=F["small"]).grid(row=i, column=0, sticky="e", padx=(10, 6), pady=5)
         entry(param_frame, var).grid(row=i, column=1, sticky="w", pady=5)

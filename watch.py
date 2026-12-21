@@ -235,13 +235,41 @@ def _grab_impl(
 
     结果: registered / out_of_scope / full / ended / not_open / error / timeout / dry_run
     """
+    prefetched_code: str | None = None
+    prefetched_until = 0.0
     if target_ts is not None:
         warmed = False
         while True:
             remain = target_ts - api.now()
             if remain <= 0:
                 break
-            # 卡点起跑前 1.5 秒发一个 HEAD，把 TCP/TLS 连接预热好，
+            # 卡点起跑前 2.5 秒先签好凭证。凭证实测至少 77 秒有效、失败提交后
+            # 仍可复用；这样开放瞬间的提交省掉 SetCredentials 的 100–800ms。
+            if prefetched_code is None and remain <= 2.5:
+                t_pf = time.time()
+                try:
+                    prefetched_code = api.set_credentials(data_id)
+                    prefetched_until = api.now() + 5.0
+                    trace(
+                        "prefetch",
+                        data_id=data_id,
+                        ok=True,
+                        ms=round((time.time() - t_pf) * 1000, 1),
+                    )
+                except TokenExpired:
+                    raise
+                except ApiError as exc:
+                    # 用空串标记"本次已尝试预取"，否则每轮都会重试
+                    prefetched_code = ""
+                    trace(
+                        "prefetch",
+                        data_id=data_id,
+                        ok=False,
+                        ms=round((time.time() - t_pf) * 1000, 1),
+                        err=str(exc)[:200],
+                    )
+                continue
+            # 起跑前 1.5 秒发一个 HEAD，把 TCP/TLS 连接预热好，
             # 避免等待 165 秒后第一次提交还要重新握手
             if not warmed and remain <= 1.5:
                 t_w = time.time()
@@ -260,7 +288,17 @@ def _grab_impl(
                 )
                 warmed = True
                 continue
-            time.sleep(min(remain, 30.0))
+            # 不要在整段 remain 上睡过去，否则会跳过预热/预取时刻
+            if prefetched_code is None:
+                threshold = 2.5
+            elif not warmed:
+                threshold = 1.5
+            else:
+                threshold = 0.0
+            if threshold and remain > threshold:
+                time.sleep(max(0.01, min(remain - threshold + 0.01, 30.0)))
+            else:
+                time.sleep(min(remain, 30.0))
     trace(
         "start",
         data_id=data_id,
@@ -276,52 +314,65 @@ def _grab_impl(
     soft_cap = 200 if target_ts is not None else 12
     while api.now() < deadline:
         attempt += 1
+        # 卡点窗口内：优先复用 2.5 秒前预取的凭证，省掉一次 SetCredentials 往返；
+        # 超过 5 秒就重新签，避免拿过期 code 反复试。
+        cached = bool(target_ts is not None and prefetched_code and api.now() < prefetched_until)
         t0 = time.time()
-        try:
-            code = api.set_credentials(data_id)
-        except TokenExpired:
-            raise
-        except ApiError as exc:
-            text = str(exc)
-            trace(
-                "attempt",
-                data_id=data_id,
-                n=attempt,
-                phase="set_credentials",
-                ok=False,
-                ms=round((time.time() - t0) * 1000, 1),
-                err=text[:220],
-                offset=round(api.offset, 3),
-            )
-            if is_scope_error(text):
-                return "out_of_scope", text
-            # status 8 / "已提交报名，等待结果"：服务端已有待定报名，别再重试
-            if "已提交" in text or "'status': 8" in text:
-                return "pending", text
-            # status 9 / "已报名"：这场本来就报过了
-            if "'status': 9" in text or "已报名" in text:
-                return "registered", text
-            # "当前讲座已报满"（status 10）等：确实没位了，别再空转
-            if any(w in text for w in FULL_WORDS) or "'status': 10" in text:
-                return "full", text
-            if any(w in text for w in NOT_START_WORDS):
-                time.sleep(args.interval)
-                continue
-            # 开放瞬间的通用拒绝：继续试，别放弃
-            if "重新进入详情页" in text:
-                soft_fail += 1
-                # 站点要求"退出详情页重进"才能再次报名：这里重新拉一次详情，
-                # 让服务端重建报名上下文，否则会一直在同一个失效状态里打转
-                refresh_detail(api, data_id)
-                # 非卡点场景：这种"业务拒绝"说明状态已过期，试 3 次就冷却
-                if target_ts is None and soft_fail >= 3:
-                    return "business", text
-                if soft_fail >= soft_cap:
-                    return "error", text
-                time.sleep(args.interval)
-                continue
-            log.warning("取报名凭证失败（第 %d 次）：%s", attempt, text)
-            return "error", text
+        if cached:
+            code = prefetched_code or ""
+        else:
+            try:
+                code = api.set_credentials(data_id)
+            except TokenExpired:
+                raise
+            except ApiError as exc:
+                text = str(exc)
+                trace(
+                    "attempt",
+                    data_id=data_id,
+                    n=attempt,
+                    phase="set_credentials",
+                    ok=False,
+                    ms=round((time.time() - t0) * 1000, 1),
+                    err=text[:220],
+                    offset=round(api.offset, 3),
+                )
+                if is_scope_error(text):
+                    return "out_of_scope", text
+                # status 8 / "已提交报名，等待结果"：服务端已有待定报名，别再重试
+                if "已提交" in text or "'status': 8" in text:
+                    return "pending", text
+                # status 9 / "已报名"：这场本来就报过了
+                if "'status': 9" in text or "已报名" in text:
+                    return "registered", text
+                # "当前讲座已报满"（status 10）等：确实没位了，别再空转
+                if any(w in text for w in FULL_WORDS) or "'status': 10" in text:
+                    return "full", text
+                if any(w in text for w in NOT_START_WORDS):
+                    time.sleep(args.interval)
+                    continue
+                # 开放瞬间的通用拒绝：继续试，别放弃
+                if "重新进入详情页" in text:
+                    soft_fail += 1
+                    # 站点要求"退出详情页重进"才能再次报名：这里重新拉一次详情，
+                    # 让服务端重建报名上下文，否则会一直在同一个失效状态里打转
+                    refresh_detail(api, data_id)
+                    prefetched_code = None
+                    prefetched_until = 0.0
+                    # 非卡点场景：这种"业务拒绝"说明状态已过期，试 3 次就冷却
+                    if target_ts is None and soft_fail >= 3:
+                        return "business", text
+                    if soft_fail >= soft_cap:
+                        return "error", text
+                    time.sleep(args.interval)
+                    continue
+                log.warning("取报名凭证失败（第 %d 次）：%s", attempt, text)
+                return "error", text
+
+            if target_ts is not None:
+                # 本轮自己签的 code 也供紧随其后的重试复用
+                prefetched_code = code
+                prefetched_until = api.now() + 5.0
 
         if args.dry_run:
             trace("attempt", data_id=data_id, n=attempt, phase="dry_run",
@@ -342,6 +393,7 @@ def _grab_impl(
                 ok=False,
                 set_ms=round((t1 - t0) * 1000, 1),
                 submit_ms=round((time.time() - t1) * 1000, 1),
+                cached=cached,
                 err=str(exc)[:220],
             )
             return "error", str(exc)
@@ -356,6 +408,7 @@ def _grab_impl(
             ok=(state == "success"),
             set_ms=round((t1 - t0) * 1000, 1),
             submit_ms=round((time.time() - t1) * 1000, 1),
+            cached=cached,
             state=state,
             msg=msg[:200],
             offset=round(api.offset, 3),
@@ -374,8 +427,10 @@ def _grab_impl(
         # 结果脚本直接停手，名额随即被抢光。这里要一直重试到 patience 用完。
         if "重新进入详情页" in msg:
             soft_fail += 1
-            # 同样要"重进详情页"才能再报
+            # 同样要"重进详情页"才能再报；重进后旧 code 作废
             refresh_detail(api, data_id)
+            prefetched_code = None
+            prefetched_until = 0.0
             if target_ts is None and soft_fail >= 3:
                 return "business", msg
             if soft_fail >= soft_cap:
@@ -673,7 +728,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="提前多少秒开始提交（抵消 Date 头秒级精度的校准误差）")
     parser.add_argument("--patience", type=float, default=180.0, help="卡点后最多坚持秒数")
     parser.add_argument("--now-patience", type=float, default=20.0, help="已开放讲座单次尝试的坚持秒数")
-    parser.add_argument("--interval", type=float, default=0.1,
+    parser.add_argument("--interval", type=float, default=0.05,
                         help="两次报名尝试之间的睡眠秒数（卡点抢票用）")
     parser.add_argument("--retry-gap", type=float, default=300.0, help="同一讲座两次尝试的最小间隔")
     parser.add_argument("--max-per-day", type=int, default=0, help="每天最多报名场次，0 不限")
