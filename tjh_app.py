@@ -215,6 +215,15 @@ Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger $trigger
     return run([POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], timeout=60)
 
 
+def scheduled_task_is_silent() -> bool:
+    """当前任务是否已经用 pythonw 运行（读取任务 XML 不需要管理员权限）。"""
+    try:
+        r = run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], timeout=20)
+    except Exception:
+        return False
+    return r.returncode == 0 and "pythonw" in (r.stdout or "")
+
+
 def apply_params(level: str, poll: str, lead: str, interval: str) -> subprocess.CompletedProcess:
     lv = int(level)
     if lv not in (0, 1, 2):
@@ -887,6 +896,8 @@ def run_gui() -> int:
         return f"systemctl {action} → 退出码 {r.returncode} {(r.stderr or '').strip()[:80]}"
 
     def do_fix_task_worker() -> str:
+        if scheduled_task_is_silent():
+            return "计划任务已经是 pythonw --auto（无窗口），无需修复"
         r = fix_scheduled_task()
         if r.returncode == 0:
             return "计划任务已改为 pythonw --auto（无窗口）"
