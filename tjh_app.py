@@ -532,7 +532,12 @@ def run_gui() -> int:
     root.after(200, drain)
     root.after(100, refresh_status)
     root.after(1000, do_read_params)  # 启动后读取一次参数
-    root.after(60000, lambda: None)
+
+    def periodic_refresh() -> None:
+        worker(fetch_status_worker)
+        root.after(60000, periodic_refresh)
+
+    root.after(60000, periodic_refresh)
     root.mainloop()
     return 0
 
