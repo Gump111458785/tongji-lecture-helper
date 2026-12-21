@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import os
+import json
 import queue
 import re
 import shutil
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -321,16 +323,67 @@ def status_snapshot() -> dict:
     return data
 
 
-def remote_trace_tail() -> str:
+def remote_trace_data() -> tuple[str, dict]:
+    """拉今天的 trace 原文 + watch-state 里的 title 映射。"""
     cmd = (
-        f"tail -n 25 {REMOTE_DIR}/traces/$(date +%Y-%m-%d).jsonl 2>/dev/null "
-        "|| echo '今天还没有 trace 记录'"
+        "echo '---TRACE---'; "
+        f"tail -n 800 {REMOTE_DIR}/traces/$(date +%Y-%m-%d).jsonl 2>/dev/null; "
+        "echo '---STATE---'; "
+        f"cat {REMOTE_DIR}/watch-state.json 2>/dev/null"
     )
     try:
-        r = ssh(cmd, timeout=20)
+        r = ssh(cmd, timeout=25)
     except subprocess.TimeoutExpired:
-        return "（SSH 超时）"
-    return r.stdout or r.stderr or "（无输出）"
+        return "", {}
+    out = r.stdout or ""
+    trace = out
+    titles: dict[str, str] = {}
+    if "---STATE---" in trace:
+        trace, state_text = trace.split("---STATE---", 1)
+        try:
+            state = json.loads(state_text)
+            for did, rec in (state.get("lectures") or {}).items():
+                if isinstance(rec, dict) and rec.get("title"):
+                    titles[str(did)] = str(rec["title"])
+        except ValueError:
+            pass
+    if trace.startswith("---TRACE---"):
+        trace = trace.split("\n", 1)[1] if "\n" in trace else ""
+    return trace.strip(), titles
+
+
+def parse_trace(raw: str) -> list[dict]:
+    records: list[dict] = []
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            records.append(obj)
+    return records
+
+
+def group_trace(records: list[dict], titles: dict | None = None) -> list[dict]:
+    titles = titles or {}
+    groups: dict[str, dict] = {}
+    for rec in records:
+        did = str(rec.get("data_id") or "")
+        if not did:
+            continue
+        g = groups.setdefault(did, {"data_id": did, "title": titles.get(did, ""), "events": []})
+        if rec.get("title"):
+            g["title"] = str(rec["title"])
+        g["events"].append(rec)
+    out = list(groups.values())
+    for g in out:
+        g["events"].sort(key=lambda x: float(x.get("t") or 0))
+        g["last_t"] = float(g["events"][-1].get("t") or 0) if g["events"] else 0.0
+    out.sort(key=lambda g: g["last_t"], reverse=True)
+    return out
 
 
 # --------------------------------------------------------------------------- GUI
@@ -458,6 +511,11 @@ def run_gui() -> int:
             root.iconbitmap(str(ICON_ICO))
     except tk.TclError:
         pass
+
+    def _report_tk_error(exc, val, tb):
+        append_log(APP_LOG, f"[x] Tk 回调异常: {exc.__name__}: {val}\n" + "".join(traceback.format_exception(exc, val, tb)))
+
+    root.report_callback_exception = _report_tk_error
     threading.Thread(target=harden_local_cookie, daemon=True).start()
     threading.Thread(target=harden_remote, daemon=True).start()
 
@@ -678,12 +736,238 @@ def run_gui() -> int:
     Tooltip(b_log_refresh, "重新拉取服务器最近的 watch.log")
 
     trace_frame = tab("过程记录")
-    trace_text = make_text(trace_frame)
-    trace_text.configure(state="disabled")
-    bar = tab_button_bar(trace_frame)
-    b_trace_refresh = FlatButton(bar, kind="ghost", text="刷新记录", command=lambda: refresh_status())
-    b_trace_refresh.pack(side="left")
+    trace_state = {"raw": "", "titles": {}, "mode": "cards"}
+
+    trace_toolbar = tk.Frame(trace_frame, bg=C["panel"])
+    trace_toolbar.pack(fill="x", padx=px(8), pady=(px(8), 0))
+    trace_summary = tk.Label(trace_toolbar, text="每场讲座一张卡片", bg=C["panel"], fg=C["dim"], font=F["small"])
+    trace_summary.pack(side="left")
+
+    trace_bar = tk.Frame(trace_frame, bg=C["panel"])
+    trace_bar.pack(side="bottom", fill="x", padx=px(8), pady=(0, px(8)))
+    b_trace_refresh = FlatButton(trace_bar, kind="ghost", text="刷新记录", command=lambda: refresh_status())
+    b_trace_refresh.pack(side="left", padx=(0, 6))
     Tooltip(b_trace_refresh, "重新拉取今天的 traces/YYYY-MM-DD.jsonl")
+    b_trace_toggle = FlatButton(trace_bar, kind="ghost", text="查看原始 JSON", command=lambda: toggle_trace_view())
+    b_trace_toggle.pack(side="left")
+    Tooltip(b_trace_toggle, "在讲座卡片和原始 trace JSON 之间切换")
+    tk.Label(trace_bar, text="点「查看原始 JSON」可看完整记录", bg=C["panel"], fg=C["dim"], font=F["small"]).pack(side="left", padx=(10, 0))
+
+    trace_stack = tk.Frame(trace_frame, bg=C["panel"])
+    trace_stack.pack(fill="both", expand=True)
+
+    card_wrap = tk.Frame(trace_stack, bg=C["panel"])
+    card_wrap.pack(fill="both", expand=True, padx=px(8), pady=(px(6), px(4)))
+    card_canvas = tk.Canvas(card_wrap, bg=C["panel"], highlightthickness=0, bd=0)
+    card_sb = tk.Scrollbar(card_wrap, command=card_canvas.yview, bg=C["panel2"], troughcolor=C["panel"],
+                           activebackground=C["muted"], relief="flat", width=px(10))
+    card_canvas.configure(yscrollcommand=card_sb.set)
+    card_sb.pack(side="right", fill="y")
+    card_canvas.pack(side="left", fill="both", expand=True)
+    card_inner = tk.Frame(card_canvas, bg=C["panel"])
+    card_window = card_canvas.create_window((0, 0), window=card_inner, anchor="nw")
+    card_inner.bind("<Configure>", lambda _e: card_canvas.configure(scrollregion=card_canvas.bbox("all")))
+    card_canvas.bind("<Configure>", lambda e: card_canvas.itemconfigure(card_window, width=e.width))
+
+    raw_wrap = tk.Frame(trace_stack, bg=C["panel"])
+    trace_raw_text = tk.Text(
+        raw_wrap, bg=C["panel2"], fg=C["paper"], insertbackground=C["paper"],
+        relief="flat", font=F["data"], wrap="word", padx=px(10), pady=px(8),
+        bd=0, highlightthickness=1, highlightbackground=C["line"],
+        highlightcolor=C["line"], spacing1=2,
+    )
+    raw_sb = tk.Scrollbar(raw_wrap, command=trace_raw_text.yview, bg=C["panel2"], troughcolor=C["panel"],
+                          activebackground=C["muted"], relief="flat", width=px(10))
+    trace_raw_text.configure(yscrollcommand=raw_sb.set)
+    raw_sb.pack(side="right", fill="y")
+    trace_raw_text.pack(side="left", fill="both", expand=True)
+    trace_raw_text.configure(state="disabled")
+    for tag, color in (("bad", C["red"]), ("good", C["green"]), ("dim", C["dim"])):
+        trace_raw_text.tag_configure(tag, foreground=color)
+
+    def _on_card_wheel(event):
+        card_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def bind_card_wheel(widget):
+        for child in widget.winfo_children():
+            child.bind("<MouseWheel>", _on_card_wheel, add="+")
+            bind_card_wheel(child)
+
+    def _fmt_ms(value):
+        try:
+            return f"{float(value):.0f}ms"
+        except (TypeError, ValueError):
+            return "?"
+
+    RESULT_LABELS = {
+        "registered": "报名成功",
+        "out_of_scope": "不在范围",
+        "full": "已满",
+        "business": "业务拒绝",
+        "ended": "已结束",
+        "timeout": "超时",
+        "error": "失败",
+        "unknown": "待确认",
+        "pending": "已提交待确认",
+        "dry_run": "dry-run",
+    }
+
+    def trace_status_style(group):
+        events = group["events"]
+        result = next((e for e in reversed(events) if e.get("event") == "result"), None)
+        if result:
+            val = str(result.get("result") or "")
+            label = RESULT_LABELS.get(val, val or "结果")
+            if val == "registered":
+                return label, C["green"], C["ink"]
+            if val in ("full", "business", "error"):
+                return label, C["red"], C["paper"]
+            if val in ("timeout", "unknown", "pending"):
+                return label, C["brass"], C["ink"]
+            return label, C["panel2"], C["muted"]
+        if any(e.get("event") == "arm_enter" for e in events):
+            return "卡点中", C["brass"], C["ink"]
+        if any(e.get("event") in ("prefetch", "warmup") for e in events):
+            return "起跑准备", C["brass"], C["ink"]
+        if any(e.get("event") == "attempt" for e in events):
+            return "尝试中", C["panel2"], C["muted"]
+        if any(e.get("event") == "armed" for e in events):
+            return "已登记卡点", C["panel2"], C["muted"]
+        return "—", C["panel2"], C["muted"]
+
+    def fmt_event_line(e):
+        ev = e.get("event")
+        ts = str(e.get("ts") or "")
+        if ev == "attempt":
+            n = e.get("n")
+            if e.get("phase") == "set_credentials":
+                return f"{ts} #{n} 签凭证失败 {_fmt_ms(e.get('ms'))} {str(e.get('err') or '')[:60]}"
+            cached = "cached " if e.get("cached") else ""
+            msg = str(e.get("msg") or e.get("err") or "")[:60]
+            return f"{ts} #{n} 提交 {cached}{_fmt_ms(e.get('submit_ms'))} {e.get('state') or ''} {msg}".strip()
+        if ev == "result":
+            label = RESULT_LABELS.get(str(e.get("result")), str(e.get("result")))
+            return f"{ts} 结果 {label} ({_fmt_ms(e.get('elapsed_ms'))}) {str(e.get('detail') or '')[:60]}".strip()
+        if ev == "prefetch":
+            return f"{ts} 预取凭证 {'✓' if e.get('ok') else '✗'} {_fmt_ms(e.get('ms'))}"
+        if ev == "warmup":
+            return f"{ts} 预热连接 {'✓' if e.get('ok') else '✗'} {_fmt_ms(e.get('ms'))}"
+        if ev == "arm_enter":
+            return f"{ts} 进入卡点 (+{e.get('wait_s', '?')}s)"
+        if ev == "armed":
+            return f"{ts} 登记卡点 开放 {e.get('open_at', '?')}"
+        if ev == "start":
+            return f"{ts} 开始尝试 {e.get('interval')}s/轮"
+        if ev == "business_cooldown":
+            return f"{ts} 业务拒绝，进入冷却"
+        return ""
+
+    def make_trace_card(group):
+        events = group["events"]
+        label, badge_bg, badge_fg = trace_status_style(group)
+        card = tk.Frame(card_inner, bg=C["panel2"], highlightbackground=C["line"], highlightthickness=1)
+        card.pack(fill="x", pady=px(5), padx=px(2))
+        body = tk.Frame(card, bg=C["panel2"])
+        body.pack(fill="x", padx=px(12), pady=px(10))
+        top = tk.Frame(body, bg=C["panel2"])
+        top.pack(fill="x")
+        title = group.get("title") or (group["data_id"][:12] + "…")
+        tk.Label(top, text=title, bg=C["panel2"], fg=C["paper"], font=("微软雅黑", 11, "bold"),
+                 anchor="w", justify="left", wraplength=px(520)).pack(side="left", fill="x", expand=True)
+        tk.Label(top, text=label, bg=badge_bg, fg=badge_fg, font=F["small"],
+                 padx=px(8), pady=px(3)).pack(side="right", padx=(px(8), 0))
+
+        open_at = next((str(e.get("open_at")) for e in reversed(events) if e.get("open_at")), "")
+        meta = group["data_id"][:12] + "…"
+        if open_at:
+            meta += f"  ·  开放 {open_at}"
+        tk.Label(body, text=meta, bg=C["panel2"], fg=C["muted"], font=F["data"]).pack(anchor="w", pady=(px(5), 0))
+
+        submits = [e for e in events if e.get("event") == "attempt" and e.get("phase") == "submit"]
+        setfails = [e for e in events if e.get("event") == "attempt" and e.get("phase") == "set_credentials"]
+        cached_n = sum(1 for e in submits if e.get("cached"))
+        ms_vals = [e.get("submit_ms") for e in submits if isinstance(e.get("submit_ms"), (int, float))]
+        avg_submit = int(sum(ms_vals) / len(ms_vals)) if ms_vals else None
+        result = next((e for e in reversed(events) if e.get("event") == "result"), None)
+        bits = []
+        if submits:
+            bits.append(f"提交 {len(submits)} 次")
+        if setfails:
+            bits.append(f"签凭证失败 {len(setfails)} 次")
+        if cached_n:
+            bits.append(f"复用凭证 {cached_n} 次")
+        if avg_submit is not None:
+            bits.append(f"平均提交 {avg_submit}ms")
+        if result and isinstance(result.get("elapsed_ms"), (int, float)):
+            bits.append(f"总耗时 {result['elapsed_ms'] / 1000:.1f}s")
+        if bits:
+            tk.Label(body, text=" · ".join(bits), bg=C["panel2"], fg=C["brass"], font=F["small"]).pack(anchor="w", pady=(px(4), 0))
+
+        preps = [e for e in events if e.get("event") in ("prefetch", "warmup")]
+        if preps:
+            parts = []
+            for e in preps[-2:]:
+                name = "预取" if e.get("event") == "prefetch" else "预热"
+                parts.append(f"{name} {'✓' if e.get('ok') else '✗'} {_fmt_ms(e.get('ms'))}")
+            tk.Label(body, text="准备：" + " · ".join(parts), bg=C["panel2"], fg=C["muted"], font=F["data"]).pack(anchor="w", pady=(px(3), 0))
+
+        recent_submits = submits[-3:]
+        if not recent_submits:
+            recent_submits = [e for e in events if e.get("event") == "attempt"][-3:]
+        lines = []
+        for e in recent_submits:
+            line = fmt_event_line(e)
+            if line:
+                lines.append(line)
+        if result:
+            lines.append(fmt_event_line(result))
+        elif not lines:
+            for e in events[-2:]:
+                line = fmt_event_line(e)
+                if line:
+                    lines.append(line)
+        for line in lines[-5:]:
+            tk.Label(body, text=mask_secret(line), bg=C["panel2"], fg=C["muted"], font=F["data"],
+                     anchor="w", justify="left", wraplength=px(560)).pack(anchor="w", pady=px(1))
+
+    def build_trace_cards(raw, titles=None):
+        trace_state["raw"] = raw or ""
+        trace_state["titles"] = titles or {}
+        records = parse_trace(trace_state["raw"])
+        groups = group_trace(records, trace_state["titles"])
+        try:
+            pos = card_canvas.yview()[0]
+        except Exception:
+            pos = 0.0
+        for child in card_inner.winfo_children():
+            child.destroy()
+        if not groups:
+            tk.Label(card_inner, text="今天还没有过程记录。等服务器进入卡点或抢课，或点「刷新记录」。",
+                     bg=C["panel"], fg=C["dim"], font=F["small"], justify="left").pack(padx=px(18), pady=px(40))
+            trace_summary.configure(text="今天还没有过程记录")
+        else:
+            for g in groups[:30]:
+                make_trace_card(g)
+            if len(groups) > 30:
+                tk.Label(card_inner, text=f"只显示最近 30 场，另有 {len(groups) - 30} 场更早记录",
+                         bg=C["panel"], fg=C["dim"], font=F["small"]).pack(pady=px(8))
+            trace_summary.configure(text=f"今日记录 {len(groups)} 场 · 最近更新 {stamp()}")
+        bind_card_wheel(card_inner)
+        card_inner.update_idletasks()
+        card_canvas.configure(scrollregion=card_canvas.bbox("all"))
+        card_canvas.yview_moveto(pos)
+
+    def toggle_trace_view():
+        if trace_state["mode"] == "cards":
+            card_wrap.pack_forget()
+            raw_wrap.pack(fill="both", expand=True, padx=px(8), pady=(px(6), px(4)))
+            trace_state["mode"] = "raw"
+            b_trace_toggle.configure(text="返回卡片")
+        else:
+            raw_wrap.pack_forget()
+            card_wrap.pack(fill="both", expand=True, padx=px(8), pady=(px(6), px(4)))
+            trace_state["mode"] = "cards"
+            b_trace_toggle.configure(text="查看原始 JSON")
 
     skip_frame = tab("跳过名单")
     skip_text = make_text(skip_frame)
@@ -814,14 +1098,14 @@ def run_gui() -> int:
         worker(fetch_status_worker)
 
     def fetch_status_worker():
-        return status_snapshot(), remote_trace_tail()
+        return status_snapshot(), remote_trace_data()
 
     def handle_result(kind, name, result) -> None:
         if kind == "err":
             append_activity(f"[x] {name}: {result}")
             return
         if name == "fetch_status_worker":
-            snap, trace = result
+            snap, trace_info = result
             if "error" in snap:
                 srv_var.set("SSH 不可达")
                 pill.configure(text="离线", bg=C["red"], fg=C["paper"])
@@ -845,7 +1129,9 @@ def run_gui() -> int:
             else:
                 pill.configure(text="未知", bg=C["panel2"], fg=C["muted"])
             fill_text(log_text, snap.get("LOG", ""))
-            fill_text(trace_text, trace)
+            trace_raw, trace_titles = trace_info
+            build_trace_cards(trace_raw, trace_titles)
+            fill_text(trace_raw_text, trace_raw)
             set_footer(f"状态已刷新 {stamp()}")
         elif name == "do_auto_worker":
             append_activity(result)
@@ -938,6 +1224,8 @@ def run_gui() -> int:
         worker(fetch_status_worker)
         root.after(60000, periodic_refresh)
 
+    nb.select(trace_frame)
+    root.after(500, lambda: nb.select(trace_frame))
     root.bind("<F5>", lambda _e: refresh_status())
     root.after(200, lambda: None)
     root.after(100, refresh_status)
