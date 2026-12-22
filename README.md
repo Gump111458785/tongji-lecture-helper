@@ -15,6 +15,8 @@
 .venv\Scripts\pythonw.exe tjh_app.py
 ```
 
+桌面图标安装到 `%LOCALAPPDATA%\TongjiLectureHelper\tjh.ico`；Windows 壳层对工作区路径下的 ICO 读取不稳定，所以快捷方式引用这个本地副本。图标生成脚本在 `tools/make-icon.ps1`。
+
 后台每小时自动检查也可以无窗口运行（计划任务已改用这一方式）：
 
 ```bat

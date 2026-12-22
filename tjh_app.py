@@ -24,12 +24,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ROOT / "assets"
-ICON_ICO = ASSETS / "tjh.ico"
-ICON_PNG = ASSETS / "tjh.png"
+# Windows 壳层/快捷方式对工作区路径下的图标读取不稳定，安装到本地 AppData 再引用。
+LOCAL_ICON_DIR = Path(os.environ.get("LOCALAPPDATA", str(ROOT / ".local"))) / "TongjiLectureHelper"
+ICON_ICO = LOCAL_ICON_DIR / "tjh.ico"
+ICON_PNG = LOCAL_ICON_DIR / "tjh.png"
+SOURCE_ICON_ICO = ASSETS / "tjh-v3.ico"
+SOURCE_ICON_PNG = ASSETS / "tjh-v3.png"
 COOKIE = ROOT / "cookie.txt"
 PUSH_LOG = ROOT / "push.log"
 SKIP = ROOT / "skip.txt"
 APP_LOG = ROOT / "app.log"
+
+
+def ensure_local_icons() -> None:
+    try:
+        LOCAL_ICON_DIR.mkdir(parents=True, exist_ok=True)
+        for src, dst in ((SOURCE_ICON_ICO, ICON_ICO), (SOURCE_ICON_PNG, ICON_PNG)):
+            if src.exists():
+                shutil.copy2(src, dst)
+    except OSError:
+        pass
 
 SSH_HOST = "root@10.30.41.183"
 SSH_PORT = "22085"
@@ -403,6 +417,7 @@ def run_gui() -> int:
             except Exception:
                 pass
 
+    ensure_local_icons()
     root = tk.Tk()
     S = max(1.0, root.winfo_fpixels("1i") / 96.0)
 
