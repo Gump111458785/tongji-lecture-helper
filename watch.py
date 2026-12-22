@@ -812,6 +812,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--now-patience", type=float, default=20.0, help="已开放讲座单次尝试的坚持秒数")
     parser.add_argument("--interval", type=float, default=0.05,
                         help="两次报名尝试之间的睡眠秒数（卡点抢票用）")
+    parser.add_argument("--no-pickup", action="store_true",
+                        help="不捡漏：不拉取/不处理有余位列表，只做固定开放卡点")
     parser.add_argument("--retry-gap", type=float, default=300.0, help="同一讲座两次尝试的最小间隔")
     parser.add_argument("--max-per-day", type=int, default=0, help="每天最多报名场次，0 不限")
     parser.add_argument("--heartbeat", type=float, default=600.0, help="心跳日志间隔秒数")
@@ -849,13 +851,13 @@ def main(argv: list[str] | None = None) -> int:
     fast_since = 0.0
 
     log.info(
-        "守护启动：poll=%.0fs(慢档%.0fs) slow-poll=%.0fs arm=%.0fs dry-run=%s",
-        args.poll, args.poll_slow, args.slow_poll, args.arm, args.dry_run,
+        "守护启动：poll=%.0fs(慢档%.0fs) slow-poll=%.0fs arm=%.0fs dry-run=%s no-pickup=%s",
+        args.poll, args.poll_slow, args.slow_poll, args.arm, args.dry_run, args.no_pickup,
     )
     log.info("直连模式：已清除代理环境变量，trust_env=False")
     trace("config", poll=args.poll, poll_slow=args.poll_slow, slow_poll=args.slow_poll,
           arm=args.arm, lead=args.lead, patience=args.patience, interval=args.interval,
-          level=args.level, once=args.once)
+          level=args.level, once=args.once, no_pickup=args.no_pickup)
 
     while True:
         cycle_start = time.time()
@@ -872,21 +874,22 @@ def main(argv: list[str] | None = None) -> int:
                 api.sync_time()
                 api_born = time.time()
 
-            # 有余位：能报就报，顺带捡漏（院级已满的讲座一旦有人退就在这里冒出来）
-            open_rows = fetch_all(api, status=1, time_filter=0, class_level=args.level)
-            open_ids = {str(r.get("DataId")) for r in open_rows}
-            for row in open_rows:
-                handle_row(api, row, args, state)
+            # 有余位：捡漏。--no-pickup 时整段跳过，只看固定开放卡点
+            if not args.no_pickup:
+                open_rows = fetch_all(api, status=1, time_filter=0, class_level=args.level)
+                open_ids = {str(r.get("DataId")) for r in open_rows}
+                for row in open_rows:
+                    handle_row(api, row, args, state)
 
-            # 不在「有余位」列表里的场次说明确实满了；等它下次重新出现，
-            # 就是新的放号机会，把退避计数清零，别拿旧账拖慢捡漏
-            for did, rec in state["lectures"].items():
-                if did in open_ids:
-                    continue
-                if rec.get("full_count"):
-                    rec["full_count"] = 0
-                if rec.get("business_count"):
-                    rec["business_count"] = 0
+                # 不在「有余位」列表里的场次说明确实满了；等它下次重新出现，
+                # 就是新的放号机会，把退避计数清零，别拿旧账拖慢捡漏
+                for did, rec in state["lectures"].items():
+                    if did in open_ids:
+                        continue
+                    if rec.get("full_count"):
+                        rec["full_count"] = 0
+                    if rec.get("business_count"):
+                        rec["business_count"] = 0
 
             # 未开始：登记卡点（同样只登记目标级别）
             if time.time() >= next_slow:
@@ -1020,6 +1023,13 @@ def main(argv: list[str] | None = None) -> int:
                 degraded_until = time.time() + probe_wait
             # 连续连接失败多半是被限流，退避逐步拉长到 10 分钟，让封禁过期
             delay = min(max(args.poll, 1.0) * (2 ** min(fail_streak, 8)), 600.0)
+            jitter = random.uniform(0, 5)
+            if next_slow:
+                wake_in = next_slow - time.time()
+                if wake_in <= 0.2:
+                    delay, jitter = 0.2, 0.0
+                elif wake_in < delay:
+                    delay, jitter = max(0.2, wake_in - 0.1), 0.0
             hint = "（疑似被限流，先冷静一会儿）" if fail_streak >= 5 else ""
             log.warning(
                 "循环出错（连续 %d 次）%s：%s，%.0fs 后重试",
@@ -1027,12 +1037,21 @@ def main(argv: list[str] | None = None) -> int:
             )
             # 连接被重置时，连接池里可能全是坏 socket；丢弃 session 下一轮重连
             api = None
-            time.sleep(delay + random.uniform(0, 5))
+            time.sleep(delay + jitter)
             continue
 
-        interval = args.poll if fast_mode else args.poll_slow
+        interval = args.poll if (args.no_pickup or fast_mode) else args.poll_slow
         elapsed = time.time() - cycle_start
-        time.sleep(max(0.2, interval - elapsed) + random.uniform(0, min(0.3, interval * 0.2)))
+        sleep_for = max(0.2, interval - elapsed)
+        jitter = random.uniform(0, min(0.3, interval * 0.2))
+        # 睡眠不能越过下一个「未开始」扫描的唤醒点，否则 poll=100s 时卡点会迟到
+        if next_slow:
+            wake_in = next_slow - time.time()
+            if wake_in <= 0.2:
+                sleep_for, jitter = 0.2, 0.0
+            elif wake_in < sleep_for:
+                sleep_for, jitter = max(0.2, wake_in - 0.1), 0.0
+        time.sleep(sleep_for + jitter)
 
 
 if __name__ == "__main__":

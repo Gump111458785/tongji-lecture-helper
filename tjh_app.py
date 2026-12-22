@@ -240,16 +240,20 @@ def scheduled_task_is_silent() -> bool:
     return r.returncode == 0 and "pythonw" in (r.stdout or "")
 
 
-def apply_params(level: str, poll: str, lead: str, interval: str) -> subprocess.CompletedProcess:
+def apply_params(level: str, poll: str, lead: str, interval: str,
+                 no_pickup: bool = False) -> subprocess.CompletedProcess:
     lv = int(level)
     if lv not in (0, 1, 2):
         raise ValueError("level 只能是 0/1/2")
     pv, lv2, iv = float(poll), float(lead), float(interval)
-    if not (0.2 <= pv <= 60) or not (0 <= lv2 <= 10) or not (0.02 <= iv <= 5):
+    if not (0.2 <= pv <= 600) or not (0 <= lv2 <= 10) or not (0.02 <= iv <= 5):
         raise ValueError("参数超出允许范围")
+    flags = f"--level {lv} --poll {pv} --lead {lv2} --interval {iv}"
+    if no_pickup:
+        flags += " --no-pickup"
     cmd = (
         "sed -i 's#^ExecStart=.*#ExecStart=/usr/bin/python3 /ics2/tj-lecture/watch.py "
-        f"--level {lv} --poll {pv} --lead {lv2} --interval {iv}"
+        f"{flags}"
         "#' /etc/systemd/system/tj-lecture.service && systemctl daemon-reload && systemctl restart tj-lecture"
     )
     return ssh(cmd, timeout=30)
@@ -1018,9 +1022,16 @@ def run_gui() -> int:
     poll_var = tk.StringVar(value="1")
     lead_var = tk.StringVar(value="1.0")
     interval_var = tk.StringVar(value="0.05")
+    no_pickup_var = tk.BooleanVar(value=False)
     for i, (label, var) in enumerate((("poll（秒）", poll_var), ("lead（提前秒数）", lead_var), ("interval（重试间隔）", interval_var)), start=1):
         tk.Label(param_frame, text=label, bg=C["panel"], fg=C["muted"], font=F["small"]).grid(row=i, column=0, sticky="e", padx=(10, 6), pady=5)
         entry(param_frame, var).grid(row=i, column=1, sticky="w", pady=5)
+    tk.Checkbutton(
+        param_frame, text="只抢固定开放（不捡漏）", variable=no_pickup_var,
+        bg=C["panel"], fg=C["paper"], activebackground=C["panel"],
+        activeforeground=C["paper"], selectcolor=C["panel2"],
+        highlightthickness=0, font=F["small"],
+    ).grid(row=4, column=0, columnspan=2, sticky="w", padx=(10, 6), pady=(8, 6))
 
     pb = tk.Frame(param_frame, bg=C["panel"])
     pb.grid(row=0, column=2, rowspan=4, sticky="nw", padx=(14, 10), pady=(10, 6))
@@ -1029,8 +1040,8 @@ def run_gui() -> int:
     Tooltip(b_read_params, "从服务器 systemd 单元读取当前 level/poll/lead/interval")
     b_apply_params = FlatButton(pb, kind="ghost", text="应用并重启守护", command=do_apply_params)
     b_apply_params.pack(fill="x")
-    Tooltip(b_apply_params, "把上面的参数写回 systemd 的 ExecStart 并重启 tj-lecture")
-    tk.Label(param_frame, text="参数只影响服务器守护；改动会立即重启服务并产生一次短暂停顿。",
+    Tooltip(b_apply_params, "把上面的参数写回 systemd 的 ExecStart，并重启 tj-lecture")
+    tk.Label(param_frame, text="参数只影响服务器守护；勾选「只抢固定开放」后不再处理有余位/捡漏。",
              bg=C["panel"], fg=C["dim"], font=F["small"]).grid(row=5, column=0, columnspan=3, sticky="w", padx=10, pady=8)
 
     # ---------------------------------------------------------------- 操作记录
@@ -1207,7 +1218,8 @@ def run_gui() -> int:
 
     def do_apply_params_worker() -> str:
         try:
-            r = apply_params(level_var.get(), poll_var.get(), lead_var.get(), interval_var.get())
+            r = apply_params(level_var.get(), poll_var.get(), lead_var.get(), interval_var.get(),
+                             no_pickup=no_pickup_var.get())
             return f"参数已应用（退出码 {r.returncode}）{(r.stderr or '').strip()[:100]}"
         except Exception as exc:  # noqa: BLE001
             return f"参数无效：{exc}"
@@ -1217,6 +1229,8 @@ def run_gui() -> int:
             for key, var in (("level", level_var), ("poll", poll_var), ("lead", lead_var), ("interval", interval_var)):
                 if key in result:
                     var.set(result[key])
+            if "no_pickup" in result:
+                no_pickup_var.set(bool(result["no_pickup"]))
 
     def do_read_params_worker() -> dict:
         r = ssh("grep '^ExecStart=' /etc/systemd/system/tj-lecture.service", timeout=20)
@@ -1226,6 +1240,7 @@ def run_gui() -> int:
             m = re.search(rf"--{key}\s+(\S+)", line)
             if m:
                 out[key] = m.group(1)
+        out["no_pickup"] = "--no-pickup" in line
         return out
 
     def do_load_skip_worker() -> str:
