@@ -241,6 +241,13 @@ def _grab_impl(
     """
     prefetched_code: str | None = None
     prefetched_until = 0.0
+
+    def _delta(ts: float) -> float | None:
+        """相对卡点目标的毫秒数（负数=提前），用于事后优化时间线。"""
+        if target_ts is None:
+            return None
+        return round((ts - target_ts) * 1000, 1)
+
     if target_ts is not None:
         warmed = False
         while True:
@@ -259,6 +266,8 @@ def _grab_impl(
                         data_id=data_id,
                         ok=True,
                         ms=round((time.time() - t_pf) * 1000, 1),
+                        delta_ms=_delta(t_pf),
+                        valid_until_ms=_delta(prefetched_until),
                     )
                 except TokenExpired:
                     raise
@@ -270,6 +279,7 @@ def _grab_impl(
                         data_id=data_id,
                         ok=False,
                         ms=round((time.time() - t_pf) * 1000, 1),
+                        delta_ms=_delta(t_pf),
                         err=str(exc)[:200],
                     )
                 continue
@@ -288,6 +298,7 @@ def _grab_impl(
                     data_id=data_id,
                     ok=ok,
                     ms=round((time.time() - t_w) * 1000, 1),
+                    delta_ms=_delta(t_w),
                     offset=round(api.offset, 3),
                 )
                 warmed = True
@@ -307,6 +318,7 @@ def _grab_impl(
         "start",
         data_id=data_id,
         target_ts=target_ts,
+        delta_ms=_delta(time.time()),
         offset=round(api.offset, 3),
         interval=args.interval,
         patience=args.patience,
@@ -338,6 +350,7 @@ def _grab_impl(
                     phase="set_credentials",
                     ok=False,
                     ms=round((time.time() - t0) * 1000, 1),
+                    delta_ms=_delta(t0),
                     err=text[:220],
                     offset=round(api.offset, 3),
                 )
@@ -401,6 +414,8 @@ def _grab_impl(
                 ok=False,
                 set_ms=round((t1 - t0) * 1000, 1),
                 submit_ms=round((time.time() - t1) * 1000, 1),
+                delta_ms=_delta(t0),
+                done_delta_ms=_delta(time.time()),
                 cached=cached,
                 err=str(exc)[:220],
             )
@@ -416,6 +431,8 @@ def _grab_impl(
             ok=(state == "success"),
             set_ms=round((t1 - t0) * 1000, 1),
             submit_ms=round((time.time() - t1) * 1000, 1),
+            delta_ms=_delta(t0),
+            done_delta_ms=_delta(time.time()),
             cached=cached,
             state=state,
             msg=msg[:200],
@@ -475,6 +492,8 @@ def grab(
             result="exception",
             detail=str(exc)[:200],
             elapsed_ms=round((time.time() - t_start) * 1000, 1),
+            target_ts=target_ts,
+            delta_ms=(round((time.time() - target_ts) * 1000, 1) if target_ts is not None else None),
         )
         raise
     trace(
@@ -483,6 +502,8 @@ def grab(
         result=result,
         detail=detail[:200],
         elapsed_ms=round((time.time() - t_start) * 1000, 1),
+        target_ts=target_ts,
+        delta_ms=(round((time.time() - target_ts) * 1000, 1) if target_ts is not None else None),
     )
     return result, detail
 
@@ -669,8 +690,18 @@ def handle_row(api: TjLecture, row: dict, args: argparse.Namespace, state: dict,
 
 
 def _card_worker(task: dict, api_obj: TjLecture, args: argparse.Namespace) -> None:
+    target = task["target_ts"]
+    trace(
+        "worker_start",
+        data_id=task["data_id"],
+        title=task.get("title", ""),
+        target_ts=target,
+        delta_ms=round((time.time() - target) * 1000, 1),
+        api_ms=task.get("api_ms"),
+        offset=round(getattr(api_obj, "offset", 0.0), 3),
+    )
     try:
-        r, d = grab(api_obj, task["data_id"], args, target_ts=task["target_ts"])
+        r, d = grab(api_obj, task["data_id"], args, target_ts=target)
     except Exception as exc:  # noqa: BLE001
         r, d = "error", f"并发卡点异常：{exc}"
     CARD_RESULTS.put((task, r, d))
@@ -681,10 +712,12 @@ def start_card_batch(due: list[dict], args: argparse.Namespace, state: dict) -> 
     if not due:
         return 0
     started = 0
+    started_tasks = []
     for task in due:
         did = task["data_id"]
         if did in CARD_ACTIVE:
             continue
+        t_api = time.time()
         try:
             api_obj = make_api(args)
             api_obj.sync_time()
@@ -692,12 +725,21 @@ def start_card_batch(due: list[dict], args: argparse.Namespace, state: dict) -> 
             log.warning("卡点并发：%s 创建连接失败：%s", task["title"], exc)
             apply_result(state, args, did, task["title"], "error", f"创建连接失败：{exc}")
             continue
+        task_info = dict(task)
+        task_info["api_ms"] = round((time.time() - t_api) * 1000, 1)
         CARD_ACTIVE.add(did)
-        t = threading.Thread(target=_card_worker, args=(task, api_obj, args), daemon=True)
+        t = threading.Thread(target=_card_worker, args=(task_info, api_obj, args), daemon=True)
         t.start()
         started += 1
+        started_tasks.append({
+            "data_id": did,
+            "title": task.get("title", ""),
+            "target_ts": task["target_ts"],
+            "api_ms": task_info["api_ms"],
+        })
     if started:
         log.info("卡点并发：%d 场进入窗口（后台线程）", started)
+        trace("batch_start", count=started, tasks=started_tasks)
     return started
 
 
