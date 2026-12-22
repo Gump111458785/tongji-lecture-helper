@@ -19,7 +19,12 @@ if (-not (Test-Path $py)) { Write-Host '[x] .venv missing, run setup.cmd first';
 if (-not (Test-Path $profilesRoot)) { Write-Host "[x] WeChat profile not found: $profilesRoot"; exit 1 }
 if (-not (Test-Path $localState)) { Write-Host "[x] WeChat Local State not found: $localState"; exit 1 }
 
-$tmp = Join-Path $env:TEMP ('tj_cookie_' + [guid]::NewGuid().ToString('N'))
+$tmpRoot = Join-Path $here '.cookie_tmp'
+if (-not (Test-Path $tmpRoot)) {
+    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+}
+# 计划任务以 Limited 令牌运行，写系统 TEMP 可能被拒；放项目内，和 cookie.txt 同等可写
+$tmp = Join-Path $tmpRoot ('tj_cookie_' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
 try {
