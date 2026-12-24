@@ -119,6 +119,8 @@ watch.cmd --level 2 --poll 1   :: 只抢院级、1 秒轮询
 
 读取时需要用当前 Windows 用户的 DPAPI 密钥解密（Chromium 的 AES-GCM 方案），
 提取结果只写到本机 `cookie.txt`，不会上传到任何地方。
+续期时只短暂结束 WeChatAppEx 的 `NetworkService` 子进程以释放 cookie 库的独占锁，
+不会结束主浏览器进程，因此正在打开的讲座页不会再被强杀/崩溃。
 
 `cookie.txt`、`token.txt`、`watch-state.json`、`skip.txt`、日志都已在 `.gitignore` 里，
 不会被提交。

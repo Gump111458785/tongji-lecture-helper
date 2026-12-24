@@ -4,10 +4,10 @@ try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONUTF8 = '1'
 # Refresh cookie.txt from WeChat's local Chromium cookie store.
-# The cookie DB is exclusively locked while WeChat's webview containers run,
-# so we briefly stop WeChatAppEx (page/mini-program containers, NOT the chat
-# client) and copy the DB in the short window before it respawns.
-# 微信偶尔会在我们复制的瞬间写库，导致某个 profile 复制失败；这里整轮重试 3 次。
+# The cookie DB is locked by WeChatAppEx's NetworkService child process. Killing
+# the whole WeChatAppEx tree crashes the open lecture page; stop only the
+# network-service child so it restarts in the background and the page survives.
+# 微信偶尔会在复制瞬间写库，导致某个 profile 复制失败；整轮重试 3 次。
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $py = Join-Path $here '.venv\Scripts\python.exe'
@@ -35,28 +35,48 @@ try {
     }
 
     $copied = 0
+    $locked = 0
+    function Copy-One($src, $dst) {
+        try {
+            $fs = [IO.File]::Open($src, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            $o = [IO.File]::Create($dst)
+            $fs.CopyTo($o)
+            $o.Close(); $fs.Close()
+            return $true
+        } catch {
+            return $false
+        }
+    }
+    function Stop-NetworkService {
+        # Only the NetworkService utility, never the main browser/page process.
+        Get-CimInstance Win32_Process -Filter "Name='WeChatAppEx.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -like '*network.mojom.NetworkService*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
     for ($round = 1; $round -le 3; $round++) {
         $copied = 0
         foreach ($t in $targets) {
             $name = $t[0]
             $src = $t[1]
             $dst = Join-Path $tmp ('cookies_' + $name)
-            for ($i = 0; $i -lt 60; $i++) {
-                Get-Process WeChatAppEx -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-                try {
-                    $fs = [IO.File]::Open($src, 'Open', 'Read', 'ReadWrite')
-                    $o = [IO.File]::Create($dst)
-                    $fs.CopyTo($o); $o.Close(); $fs.Close()
-                    $copied++
-                    break
-                } catch { Start-Sleep -Milliseconds 100 }
+            $done = $false
+            for ($try = 0; $try -lt 6 -and -not $done; $try++) {
+                if (Copy-One $src $dst) { $done = $true; break }
+                if ($try -eq 0) { $locked++ }
+                Stop-NetworkService
+                # Chromium respawns the helper quickly; copy in the short unlocked window
+                for ($i = 0; $i -lt 30 -and -not $done; $i++) {
+                    if (Copy-One $src $dst) { $done = $true }
+                    else { Start-Sleep -Milliseconds 5 }
+                }
             }
+            if ($done) { $copied++ }
         }
         if ($copied -eq $targets.Count) { break }
         Write-Host "[!] round $round copied $copied / $($targets.Count), retrying ..."
         Start-Sleep -Seconds 2
     }
-    Write-Host "[*] copied $copied cookie databases"
+    Write-Host "[*] copied $copied cookie databases (locked resolved $locked times)"
 
     if ($copied -eq 0) {
         Write-Host '[x] 一个库都没复制成功：微信可能正在写库，稍后重试，或先完全退出微信'
